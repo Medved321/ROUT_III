@@ -116,6 +116,43 @@ class Frame:
             off = dst_base + r * self._row0
             self.buf[off:off + 3] = src[r * 3:r * 3 + 3]
 
+    def copy_column_from(self, src: "Frame", x: int, y0: int, y1: int,
+                         sx: int | None = None) -> None:
+        """Copy one vertical span of RGB pixels from ``src`` (portal window).
+
+        Both buffers use the same internal grid, so this is a bulk strided
+        copy per column — no intermediate Surface and no second upscale.
+        """
+        if x < 0 or x >= self.iw:
+            return
+        sx = x if sx is None else sx
+        if sx < 0 or sx >= src.iw:
+            return
+        if y0 < 0:
+            y0 = 0
+        if y1 > self.ih:
+            y1 = self.ih
+        if y1 > src.ih:
+            y1 = src.ih
+        if y0 >= y1:
+            return
+        n = y1 - y0
+        if _HAVE_NP:
+            dst = _np.frombuffer(self.buf, dtype=_np.uint8).reshape(
+                self.ih, self.iw, 3)
+            from_buf = _np.frombuffer(src.buf, dtype=_np.uint8).reshape(
+                src.ih, src.iw, 3)
+            dst[y0:y1, x] = from_buf[y0:y1, sx]
+            return
+        row = self._row0
+        srow = src._row0
+        buf = self.buf
+        sbuf = src.buf
+        for r in range(y0, y1):
+            off = r * row + x * 3
+            soff = r * srow + sx * 3
+            buf[off:off + 3] = sbuf[soff:soff + 3]
+
     def vspan_bytes(self, x: int, y0: int, y1: int, rgb) -> None:
         """Fill a vertical span of one column with a solid colour."""
         iw, ih = self.iw, self.ih

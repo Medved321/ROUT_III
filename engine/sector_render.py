@@ -177,6 +177,12 @@ class SectorScene:
         door_lister = getattr(sm, 'door_linedefs', None)
         self.door_lines = set(door_lister()) if door_lister else set()
         self.door_progress: dict[int, float] = {}
+        # Linear portals (``special == SPECIAL_PORTAL``): symmetric pairs of
+        # lines of any sidedness.  Built once per scene, not per seg or per
+        # frame; an asymmetric/degenerate link is absent here and stays a wall.
+        portal_lister = getattr(sm, 'portal_pairs', None)
+        self.portal_pairs: dict[int, int] = portal_lister() if portal_lister else {}
+        self.portal_lines = set(self.portal_pairs)
         self.floor_h = [s.floor_h for s in sm.sectors]
         self.ceil_h = [s.ceil_h for s in sm.sectors]
         self.light = [s.light for s in sm.sectors]
@@ -653,9 +659,38 @@ def _walk_subsectors(tree, px, py, pa) -> list:
     return out
 
 
+def _clip_seg_to_half(ax1, ay1, ax2, ay2, u_off, clip_half):
+    """Clip a seg to ``d * sign >= 0`` of ``clip_half``.
+
+    ``clip_half = (ox, oy, nx, ny, sign)`` is the destination portal plane in
+    the virtual pass.  Its camera stands just outside the destination room, so
+    unclipped rendering would draw the camera's own room between it and the
+    threshold; at oblique angles that room fills the window.  Trimming a seg at
+    the plane also advances ``u_off`` by the removed length, so its texture
+    phase stays tied to the world.
+    """
+    if clip_half is None:
+        return ax1, ay1, ax2, ay2, u_off, True
+    ox, oy, nx, ny, sign = clip_half
+    d1 = ((ax1 - ox) * nx + (ay1 - oy) * ny) * sign
+    d2 = ((ax2 - ox) * nx + (ay2 - oy) * ny) * sign
+    if d1 <= 0.0 and d2 <= 0.0:
+        return ax1, ay1, ax2, ay2, u_off, False
+    if d1 >= 0.0 and d2 >= 0.0:
+        return ax1, ay1, ax2, ay2, u_off, True
+    length = math.hypot(ax2 - ax1, ay2 - ay1)
+    t = d1 / (d1 - d2)
+    ix = ax1 + (ax2 - ax1) * t
+    iy = ay1 + (ay2 - ay1) * t
+    if d1 < 0.0:
+        return ix, iy, ax2, ay2, u_off + t * length, True
+    return ax1, ay1, ix, iy, u_off, True
+
+
 def _seg_wall_bands(bands, scene, tree, si, px, py, pa, F, hc, iw, ih, eye,
                     view, clip_top=None, clip_bot=None, flat_spans=None,
-                    view_buf=None, solid_depth=None, clip_hist=None):
+                    view_buf=None, solid_depth=None, clip_hist=None,
+                    portal_spans=None, ignore_lines=None, clip_half=None):
     """Project one seg into ``bands``, DOOM ``R_RenderSegLoop`` style.
 
     Without clip arrays the seg is emitted as raw projected bands (no
@@ -709,6 +744,22 @@ def _seg_wall_bands(bands, scene, tree, si, px, py, pa, F, hc, iw, ih, eye,
     cur = s.front_sec
     if li < 0 or li >= scene.n_lines or not (0 <= cur < len(scene.floor_h)):
         return
+    # Virtual portal pass: the destination wall itself is the threshold the
+    # camera just crossed; rendering it would put a wall where the window is.
+    if ignore_lines and li in ignore_lines:
+        return
+    u_off = s.u_off
+    if clip_half is not None:
+        ax1, ay1, ax2, ay2, u_off, keep = _clip_seg_to_half(
+            ax1, ay1, ax2, ay2, u_off, clip_half)
+        if not keep:
+            return
+    # A portal line is a window even when it is two-sided: an ordinary equal-
+    # height opening draws no band at all, so without this the paired space
+    # would be seen directly (or not at all) instead of through the window.
+    # It owns the column exactly like a one-sided wall, which also keeps the
+    # far side of its own opening from painting over the composite.
+    is_portal = li in scene.portal_lines
     # A slab border is an overlay, not a wall (task 4.1): the host's flats must
     # keep spanning the footprint underneath, so this path contributes no
     # band, no flats and no clip movement.  The plate paints itself on top in
@@ -810,7 +861,6 @@ def _seg_wall_bands(bands, scene, tree, si, px, py, pa, F, hc, iw, ih, eye,
         if covered:
             return
     seg_len = math.hypot(ax2 - ax1, ay2 - ay1) or 1.0
-    u_off = s.u_off
     ds = s2 - s1
     dt = t2 - t1
     inv_iw = 1.0 / iw
@@ -830,7 +880,7 @@ def _seg_wall_bands(bands, scene, tree, si, px, py, pa, F, hc, iw, ih, eye,
             tu = u_off + u * seg_len
             yc = hc + (eye - Sc) * F / t
             yf = hc + (eye - Sf) * F / t
-            if not two:
+            if not two or is_portal:
                 if yf <= yc:
                     continue
                 y0 = 0.0 if yc < 0.0 else yc
@@ -838,6 +888,8 @@ def _seg_wall_bands(bands, scene, tree, si, px, py, pa, F, hc, iw, ih, eye,
                 if y1 > y0:
                     bands.append((col, y0, y1, mid_tex, lv, tu,
                                   ax1, ay1, ax2, ay2, t))
+                    if portal_spans is not None and is_portal:
+                        portal_spans.append((col, y0, y1, t, li))
                 continue
             ycb = hc + (eye - Bc) * F / t
             yfb = hc + (eye - Bf) * F / t
@@ -915,12 +967,18 @@ def _seg_wall_bands(bands, scene, tree, si, px, py, pa, F, hc, iw, ih, eye,
                 if view_buf is not None and t < view_buf[col]:
                     view_buf[col] = t
             continue
-        if not two:
+        if not two or is_portal:
             y0 = yc if yc > ceilt else ceilt
             y1 = yf if yf < flrob else flrob
             if y1 > y0:
                 bands.append((col, y0, y1, mid_tex, lv, tu,
                               ax1, ay1, ax2, ay2, t))
+                if portal_spans is not None and is_portal:
+                    # The wall band is the window: only its visible part gets
+                    # replaced by the view from the paired space.  A nearer
+                    # wall drawn later is filtered out by ``solid_depth``
+                    # before the composite (the bands are order-independent).
+                    portal_spans.append((col, y0, y1, t, li))
             # The nearest solid wall owns the column from now on.  The clip
             # arrays are deliberately NOT closed (task 1.2): an irreversible
             # close is what used to evict a nearer wall drawn later.
@@ -1028,7 +1086,10 @@ def bsp_painter_frame(vh=None, vy=None) -> list:
     return bsp_clipped_frame(vh, vy)[0]
 
 
-def bsp_clipped_frame(vh=None, vy=None, view_buf=None) -> tuple:
+def bsp_clipped_frame(vh=None, vy=None, view_buf=None, *, frame=None,
+                      camera=None, eye=None, upscale=True,
+                      portal_spans=None, ignore_lines=None,
+                      sector_point=None, clip_half=None) -> tuple:
     """Near->far BSP wall frame with DOOM column clipping (task 4.2).
 
     Walks the tree near-to-far and feeds every visible seg through
@@ -1037,6 +1098,12 @@ def bsp_clipped_frame(vh=None, vy=None, view_buf=None) -> tuple:
     (or are discarded entirely).  Returns ``(order, clip_top, clip_bot)`` so
     task 4.3 can bound flat spans by the final opening frontier.  An optional
     ``view_buf`` collects the per-column occlusion distances (task 4.4).
+
+    ``frame``/``camera``/``eye``/``upscale`` let a portal render the paired
+    space into a *separate* framebuffer without touching ``gs.screen``; the
+    main pass still performs the single upscale.  ``portal_spans`` collects
+    the visible part of a portal wall for that composite, ``ignore_lines``
+    removes the destination threshold in the virtual pass.
     """
     vh = vh if vh is not None else const.H
     vy = vy if vy is not None else 0
@@ -1044,26 +1111,49 @@ def bsp_clipped_frame(vh=None, vy=None, view_buf=None) -> tuple:
     # Slab occluders are per-frame state: the sprite pass reads them after this
     # frame, and a map without plates (or the rollback flag) must leave nothing
     # behind from the previous one.
+    # A virtual portal pass runs INSIDE the main one and must not steal the
+    # slab occluders the sprite pass will read afterwards.  The main pass keeps
+    # the value it computes, exactly as before portals existed.
+    virtual = frame is not None
+    saved_occluders = gs.platform_occluders if virtual else None
     gs.platform_occluders = None
     if scene is None:
-        gs.screen.fill(VOID)
-        pygame.draw.rect(gs.screen, VOID, (0, vy, const.W, vh))
+        if frame is None:
+            gs.screen.fill(VOID)
+            pygame.draw.rect(gs.screen, VOID, (0, vy, const.W, vh))
+        else:
+            frame.clear(VOID)
+        if virtual:
+            gs.platform_occluders = saved_occluders
         return [], [], []
     scale = max(1, gs.render_scale)
     vs = max(1, gs.vs_scale)
     iw = const.W // scale
     ih = max(2, vh // vs)
-    frame = _fb_ensure()
+    frame = frame if frame is not None else _fb_ensure()
     iw_f, ih_f = _fb_dims(frame)
     if iw_f < 1 or ih_f < 1:
+        if virtual:
+            gs.platform_occluders = saved_occluders
         return [], [], []
     frame.clear(VOID)
     fwidths = _fb_widths(iw, iw_f)
-    px, py, pa = gs.px, gs.py, gs.pa
-    if _player_sector(scene) < 0:
-        _upscale(frame, vy, vh)
+    if camera is None:
+        px, py, pa = gs.px, gs.py, gs.pa
+    else:
+        px, py, pa = camera
+    # A portal camera stands just OUTSIDE the destination room (behind its
+    # one-sided wall), so the "is the camera in a sector?" guard must use a
+    # point just inside that room.  Projection still uses the real camera.
+    gx, gy = sector_point if sector_point is not None else (px, py)
+    if _player_sector(scene, gx, gy) < 0:
+        if upscale and frame is gs.frame:
+            _upscale(frame, vy, vh)
+        if virtual:
+            gs.platform_occluders = saved_occluders
         return [], [], []
-    eye = _current_eye(scene)
+    if eye is None:
+        eye = _current_eye(scene, px, py)
     F = FOCAL * ih / vh
     hc = ih / 2.0
     view = max(1, gs.view_dist)
@@ -1096,7 +1186,8 @@ def bsp_clipped_frame(vh=None, vy=None, view_buf=None) -> tuple:
             _seg_wall_bands(bands, scene, bsp, si, px, py, pa,
                             F, hc, iw, ih, eye, view,
                             clip_top, clip_bot, flat_spans, view_buf,
-                            solid_depth, clip_hist)
+                            solid_depth, clip_hist,
+                            portal_spans, ignore_lines, clip_half)
     # ---- Phase B: visplane flats (task 4.3) ----
     if flat_spans:
         if gs.flat_textured and HAVE_NP:
@@ -1121,7 +1212,22 @@ def bsp_clipped_frame(vh=None, vy=None, view_buf=None) -> tuple:
         gs.platform_occluders = platform_render.draw_platforms(
             frame, scene, px, py, pa, eye, F, hc, iw, ih, iw_f, ih_f,
             fwidths, clip_top, clip_bot, view_buf, view, vh, vy, clip_hist)
-    _upscale(frame, vy, vh)
+    # ---- Phase E: portal windows ----
+    # The paired space is rendered into a throwaway frame and copied INTO the
+    # wall band's columns while both buffers are still internal resolution.
+    # A nearer wall that arrived later in BSP order owns the column and hides
+    # the portal, so drop stale spans by the final per-column owner depth.
+    if portal_spans and scene.portal_pairs:
+        from engine import portal_render
+
+        visible = [s for s in portal_spans if s[3] <= solid_depth[s[0]]]
+        portal_render.composite(
+            frame, visible, scene, (px, py, pa), vh, vy,
+            iw, ih, iw_f, ih_f, fwidths, view)
+    if upscale and frame is gs.frame:
+        _upscale(frame, vy, vh)
+    if virtual:
+        gs.platform_occluders = saved_occluders
     return order, clip_top, clip_bot
 
 
@@ -1138,7 +1244,8 @@ def _upscale(frame, vy, vh):
         pygame.draw.rect(gs.screen, VOID, (0, vy, const.W, vh))
 
 
-def _current_eye(scene: SectorScene | None) -> float:
+def _current_eye(scene: SectorScene | None,
+                 px: float | None = None, py: float | None = None) -> float:
     """Camera height in world units.
 
     ``gs.player_z`` — the support height the server computed for the local
@@ -1151,7 +1258,9 @@ def _current_eye(scene: SectorScene | None) -> float:
     if pz is not None:
         return pz + CAM_Z
     if scene is not None:
-        return scene.floor_at(gs.px, gs.py) + CAM_Z
+        fx = gs.px if px is None else px
+        fy = gs.py if py is None else py
+        return scene.floor_at(fx, fy) + CAM_Z
     return CAM_Z
 
 
@@ -1199,11 +1308,14 @@ def project_object(wx: float, wy: float, world_h: float,
     return sx, sh, ground_y, perp
 
 
-def _player_sector(scene: SectorScene | None) -> int:
+def _player_sector(scene: SectorScene | None,
+                   px: float | None = None, py: float | None = None) -> int:
     if scene is None:
         return -1
+    fx = gs.px if px is None else px
+    fy = gs.py if py is None else py
     try:
-        return scene.sm.find_sector_at(gs.px, gs.py)
+        return scene.sm.find_sector_at(fx, fy)
     except Exception:
         return -1
 
@@ -1234,7 +1346,10 @@ def render_scene(vh=None, vy=None) -> list:
         return [999.0] * iw
     view = max(1, gs.view_dist)
     view_buf = [view] * iw
-    bsp_clipped_frame(vh, vy, view_buf)
+    # Passing an (initially empty) list opts the main pass into portal window
+    # collection.  Maps without portals pay one empty-list test; the virtual
+    # pass deliberately passes None so recursion cannot start.
+    bsp_clipped_frame(vh, vy, view_buf, portal_spans=[])
     return view_buf
 
 

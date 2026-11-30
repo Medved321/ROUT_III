@@ -21,7 +21,8 @@ import pygame  # noqa: E402
 
 from client.sector_editor import SectorEditor, new_room  # noqa: E402
 from shared.sector_map import (  # noqa: E402
-    LineDef, Sector, SectorMap, SideDef, Vertex,
+    PORTAL_EXIT_BACK, PORTAL_EXIT_FRONT, LineDef, Sector, SectorMap, SideDef,
+    Vertex,
 )
 from client.sector_editor_screen import (  # noqa: E402
     BASE_CHIPS_H, CHIP_ROW_H, FIELD_H, HINT_BLOCK_H, MAPS_DIR, MAP_ROW_H,
@@ -494,11 +495,50 @@ def _check_panel_layout(surface) -> None:
         assert scr.panel.contains(pygame.Rect(scr.panel.x, scr._hint_y,
                                               scr.panel.width, HINT_BLOCK_H)), \
             f"{w}x{h}: hints at {scr._hint_y} fall outside {scr.panel}"
-        # Worst case: a two-sided line has 9 chips. They used to run into the
-        # description at prop_rect.y + 118, which was a fixed offset.
-        assert len(scr._prop_chips) == 9, \
-            f"{w}x{h}: expected 9 chips, got {sorted(scr._prop_chips)}"
+        # Every two-sided line now has 11 chips: the two per-line portal
+        # settings appear even when the wall is unlinked or outside a portal.
+        # They used to run into the description at prop_rect.y + 118.
+        assert len(scr._prop_chips) == 11, \
+            f"{w}x{h}: expected 11 chips, got {sorted(scr._prop_chips)}"
+        assert {"oneway", "exit"} <= set(scr._prop_chips)
+        assert "unlink" not in scr._prop_chips
         assert all(r.height == FIELD_H for r in scr._prop_chips.values())
+        # A prepared ordinary line gets a label and front/back arrows on the
+        # canvas even before a partner is linked.
+        assert ed.set_portal_exit_side(ids[1], PORTAL_EXIT_BACK)
+        assert scr._portal_label(ids[1]) == f"{ids[1]} вых:зад"
+        assert scr._portal_side_dirs(ids[1]) is not None
+        scr._set_sel(line=ids[1])
+        scr.draw(surf)
+        scr._panel_down(scr._prop_chips["oneway"].center)
+        assert ed.lines[ids[1]].portal_one_way
+        ed.set_portal_one_way(ids[1], False)
+        ed.set_portal_exit_side(ids[1], 0)
+        # A linked line adds the unlink chip; the panel height follows the
+        # worst case, not this unlinked default.
+        assert ed.link_portal(ids[0], ids[2]) == []
+        scr._set_sel(line=ids[0])
+        scr.draw(surf)
+        keys = set(scr._prop_chips)
+        assert {"oneway", "exit", "unlink"} <= keys, sorted(keys)
+        assert len(keys) == 12, sorted(keys)
+        assert all(scr._prop_rect.contains(r)
+                   for r in scr._prop_chips.values()), w
+        # The same parameters are drawn on the canvas next to each portal line.
+        assert scr._portal_label(ids[0]) == f"{ids[0]}<->{ids[2]}"
+        assert scr._portal_label(ids[2]) == f"{ids[2]}<->{ids[0]}"
+        ed.set_portal_one_way(ids[0], True)
+        assert scr._portal_label(ids[0]) == f"{ids[0]}>{ids[2]}"
+        assert scr._portal_label(ids[2]) == f"{ids[2]}<-{ids[0]}"
+        ed.set_portal_exit_side(ids[0], PORTAL_EXIT_FRONT)
+        assert scr._portal_label(ids[0]) == f"{ids[0]}>{ids[2]} вых:перед"
+        assert scr._portal_label(ids[2]) == f"{ids[2]}<-{ids[0]}"
+        # The front/back arrows follow the engine frame, not a guessed winding.
+        front, back = scr._portal_side_dirs(ids[0])
+        frame = ed.sm._line_frame(ids[0], ed.lines, ed.verts)
+        sign = ed.sm._line_front_sign(ids[0], frame)
+        assert front == (frame[4] * sign, frame[5] * sign)
+        assert back == (-front[0], -front[1])
         tex_rows = -(-len(WALL_TEXTURE_ORDER) // TEX_COLS)
         assert scr._tex_block_h == 52 + tex_rows * TEX_ROW_H
         assert max(r.bottom for r in scr._tex_rects.values()) \

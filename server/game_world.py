@@ -20,7 +20,8 @@ from shared.map_data import GameMap, TILE
 from shared.sector_map import SectorMap, KEY_BITS, EYE_HEIGHT, ACTOR_HEIGHT
 from shared.combat import (
     DEFAULT_TICK_RATE, USE_REASON_OK, USE_REASON_CODES,
-    fps60_per_tick, ms_to_ticks, tick_interval, validate_tick_rate,
+    fps60_per_tick, ms_to_ticks, normalize_angle, tick_interval,
+    validate_tick_rate,
 )
 from server.game_data import (
     PLAYER_RADIUS, PLAYER_MAX_HP, ENEMY_DB, ENEMY_RADIUS,
@@ -54,6 +55,12 @@ DOOR_POINT_RADIUS = BALL_SUB_STEP * 0.5
 # the .mt1 geometry; the client already draws the map, so the server reads it
 # to count and award a secret the first time a player steps inside one.
 SECRET_SPECIAL = 9
+
+# A portal exit is offset a fraction of a pixel into the destination room:
+# ``portal_transform`` lands exactly one actor radius from the threshold, and
+# a floating-point hair under that distance would make ``can_move_px`` reject
+# the spawn as "inside the wall".
+PORTAL_EXIT_MARGIN = 0.5
 
 
 def _spawn_px(spawns: list[tuple[float, float]]) -> tuple[float, float]:
@@ -160,6 +167,25 @@ class GameWorld:
         # Last "use" decision per player_id, for the advisory snapshot byte.
         self._use_reason: dict[int, int] = {}
         self._init_doors()
+
+        # Linear portals: a symmetric pair of linedefs of any sidedness.  The map is
+        # immutable and shared between parties, so both the partner table and
+        # each line frame are built once per world, not per tick/sub-step.
+        portal_lister = getattr(self.game_map, 'portal_pairs', None)
+        self._portal_pairs: dict[int, int] = (
+            portal_lister() if portal_lister is not None else {})
+        self._portal_frames: dict[int, tuple] = {}
+        self._portal_front_signs: dict[int, int] = {}
+        line_frame = getattr(self.game_map, '_line_frame', None)
+        front_sign = getattr(self.game_map, '_line_front_sign', None)
+        for li in self._portal_pairs:
+            frame = line_frame(li, self.game_map.linedefs,
+                               self.game_map.verts) if line_frame else None
+            if frame is not None:
+                self._portal_frames[li] = frame
+                if front_sign is not None:
+                    self._portal_front_signs[li] = front_sign(li, frame)
+        self._portal_used: set[int] = set()
 
     # ------------------------------------------------------------------
     #  Player management
@@ -700,7 +726,10 @@ class GameWorld:
     #  Movement (smooth per-axis sliding, ROUT_II_III model)
     # ------------------------------------------------------------------
     def _apply_movement(self) -> None:
-        for _eid, comps in self.entities.query(Position, Velocity, Collider):
+        # One teleport per entity per tick: without this a diagonal dash could
+        # cross a portal on X and immediately cross its partner on Y.
+        self._portal_used.clear()
+        for eid, comps in self.entities.query(Position, Velocity, Collider):
             pos: Position = comps[Position]
             vel: Velocity = comps[Velocity]
             r = comps[Collider].radius
@@ -709,10 +738,11 @@ class GameWorld:
             # MAX_MOVE_STEP_PX -- i.e. every ordinary walking step -- take the
             # single-check fast path and pay no extra cost; longer steps are
             # split into equal sub-steps and stop at the first blocked one.
+            moved = False
             if vel.dx != 0.0:
-                self._advance_axis(pos, vel.dx, r, 0)
-            if vel.dy != 0.0:
-                self._advance_axis(pos, vel.dy, r, 1)
+                moved = self._advance_axis(pos, vel.dx, r, 0, eid)
+            if vel.dy != 0.0 and not moved:
+                moved = self._advance_axis(pos, vel.dy, r, 1, eid)
             vel.dx = 0.0
             vel.dy = 0.0
 
@@ -736,30 +766,181 @@ class GameWorld:
             return 0.0
         return support_at(x, y, pos.z)
 
+    def _portal_hit(self, li: int, x0: float, y0: float,
+                    x1: float, y1: float, r: float
+                    ) -> tuple[float, float, int] | None:
+        """First point where ``(x0,y0) -> (x1,y1)`` reaches portal line ``li``.
+
+        The actor centre stops one radius short of a solid line plane, so the
+        trigger is the offset line ``d = ±r``, not ``d = 0``. The sign selects
+        the approached face: a one-sided wall has only ``+r``, a two-sided
+        portal has both and preserves the face on the way out. This is a swept
+        test over every movement sub-step: a dash covers 75 px/tick and would
+        otherwise skip the threshold entirely. The tangent interval check keeps
+        a step that merely passes the line's extension from firing.
+        """
+        frame = self._portal_frames.get(li)
+        if frame is None:
+            return None
+        ax, ay, tx, ty, nx, ny, length = frame
+        d0 = (x0 - ax) * nx + (y0 - ay) * ny
+        d1 = (x1 - ax) * nx + (y1 - ay) * ny
+        if d0 >= 0.0:
+            side, target = 1, r
+            if d0 < target - 1e-6 or d1 > target or d1 >= d0:
+                return None
+        else:
+            side, target = -1, -r
+            if d0 > target + 1e-6 or d1 < target or d1 <= d0:
+                return None
+        den = d0 - d1
+        if abs(den) <= 1e-12:
+            return None
+        t = (d0 - target) / den
+        if t < 0.0 or t > 1.0:
+            return None
+        hx = x0 + (x1 - x0) * t
+        hy = y0 + (y1 - y0) * t
+        u = ((hx - ax) * tx + (hy - ay) * ty) / length
+        if u < 0.0 or u > 1.0:
+            return None
+        return hx, hy, side
+
+    def _try_portal(self, eid: int, pos: Position, x0: float, y0: float,
+                    x1: float, y1: float, r: float) -> tuple[float, float] | bool | None:
+        """Teleport across a crossed portal; return the landing point on success.
+
+        ``False`` means "crossed a portal but the destination is unusable" —
+        the caller must still stop, otherwise the actor would walk through the
+        wall it just failed to leave.  ``None`` means no crossing at all.
+        """
+        if eid in self._portal_used or not self._portal_pairs:
+            return None
+        hit = None
+        src = -1
+        for li in self._portal_pairs:
+            found = self._portal_hit(li, x0, y0, x1, y1, r)
+            if found is None:
+                continue
+            # A one-way portal is active only from the source's FRONT face.
+            # From the other face the line stays an ordinary doorway: walking
+            # through it into the neighbouring room is not a reverse teleport.
+            if (self.game_map.linedefs[li].portal_one_way
+                    and found[2] * self._portal_front_signs.get(li, 1) < 0):
+                continue
+            hit, src = found, li
+            break
+        if hit is None:
+            return None
+        hx, hy, side = hit
+        self._portal_used.add(eid)
+        rot = self.entities.get_component(eid, Rotation)
+        if rot is None:
+            return False
+        moved = self.game_map.portal_transform(
+            src, hx, hy, rot.angle, False, self._portal_pairs)
+        if moved is None:
+            return False
+        x2, y2, a2 = moved
+        dst = self._portal_pairs[src]
+        dst_frame = self._portal_frames.get(dst)
+        if dst_frame is not None:
+            # Step off the threshold. The transform is a similarity: the
+            # source crossing distance (one radius) is scaled by
+            # len(dst)/len(src). For a ONE-SIDED destination that ratio can
+            # put the landing INSIDE the actor-radius exclusion around the
+            # blocking line, so a fixed margin is not enough and the crossing
+            # is refused by can_move_px(). Push along the destination normal
+            # until the actor actually clears that line. A two-sided opening
+            # is passable and keeps the exact transformed landing.
+            # The side is read from the landing itself: portal_transform()
+            # may have dropped a forced exit that pointed into the void, so
+            # asking the raw flag again would push the actor further into it.
+            bx, by, _tx, _ty, dnx, dny, _dl = dst_frame
+            dist = (x2 - bx) * dnx + (y2 - by) * dny
+            landing_side = 1.0 if dist >= 0.0 else -1.0
+            if self.game_map.line_blocks(dst):
+                clearance = landing_side * dist
+                need = r + PORTAL_EXIT_MARGIN
+                if clearance < need:
+                    push = (need - clearance) * landing_side
+                    x2 += push * dnx
+                    y2 += push * dny
+            else:
+                x2 += landing_side * dnx * PORTAL_EXIT_MARGIN
+                y2 += landing_side * dny * PORTAL_EXIT_MARGIN
+        if not self.can_move_px(x2, y2, r):
+            return False
+        # Never carry the source z across a height gap: a portal may join two
+        # floors far apart, and support_at() from the old z would refuse.
+        base = self._ground_z(x2, y2)
+        support_at = getattr(self.game_map, 'support_at', None)
+        z2 = support_at(x2, y2, base) if support_at is not None else 0.0
+        if z2 is None:
+            return False
+        pos.x, pos.y, pos.z = x2, y2, z2
+        rot.angle = normalize_angle(a2)
+        dash = self.entities.get_component(eid, Dash)
+        if dash is not None:
+            dash.ticks = 0
+        player = self.entities.get_component(eid, Player)
+        if player is not None and player.state == 3:
+            player.state = 0
+        return x2, y2
+
     def _advance_axis(self, pos: Position, step: float, r: float,
-                      axis: int) -> None:
+                      axis: int, eid: int | None = None) -> bool:
         """Advance ``pos`` along one axis by ``step``, stopping at the first
         blocked sub-step.  Axes stay independent, so wall sliding is preserved.
+
+        Returns ``True`` when the actor was teleported so ``_apply_movement``
+        can stop the other axis and clear velocity for this tick.
         """
         cur = pos.x if axis == 0 else pos.y
         a = abs(step)
         if a <= self.max_move_step_px:
-            z = self._step_free(pos, cur + step, r, axis)
+            nxt = cur + step
+            if axis == 0:
+                p0, p1 = (cur, pos.y), (nxt, pos.y)
+            else:
+                p0, p1 = (pos.x, cur), (pos.x, nxt)
+            if eid is not None:
+                hit = self._try_portal(
+                    eid, pos, p0[0], p0[1], p1[0], p1[1], r)
+                if hit is not False and hit is not None:
+                    return True
+                if hit is False:
+                    # Crossed a portal whose landing is unusable: keep the
+                    # actor on this side instead of walking through the wall.
+                    return False
+            z = self._step_free(pos, nxt, r, axis)
             if z is not None:
-                self._set_axis(pos, cur + step, axis)
+                self._set_axis(pos, nxt, axis)
                 pos.z = z
-            return
+            return False
         n = int(math.ceil(a / self.max_move_step_px))
         sub = step / n
         start = cur
         for i in range(1, n + 1):
             nxt = start + sub * i
+            other = pos.y if axis == 0 else pos.x
+            prev = cur if axis == 0 else pos.y
+            if eid is not None:
+                if axis == 0:
+                    hit = self._try_portal(eid, pos, prev, other, nxt, other, r)
+                else:
+                    hit = self._try_portal(eid, pos, other, prev, other, nxt, r)
+                if hit is not False and hit is not None:
+                    return True
+                if hit is False:
+                    return False
             z = self._step_free(pos, nxt, r, axis)
             if z is None:
                 break
             self._set_axis(pos, nxt, axis)
             pos.z = z
             cur = nxt
+        return False
 
     def _ground_z(self, x: float, y: float) -> float:
         """Host floor under a point: camera, spawn and item heights."""

@@ -12,7 +12,8 @@ import math
 from shared.sector_map import (
     DOOR_LOCK_BY_TEXTURE, DOOR_TEXTURE_BY_LOCK, DOOR_TEXTURE_NONE,
     MAX_SECTOR_HEIGHT, MIN_PLATFORM_THICKNESS, MIN_SECTOR_HEIGHT,
-    SPECIAL_DOORS, STEP_HEIGHT,
+    PORTAL_EXIT_AUTO, PORTAL_EXIT_BACK, PORTAL_EXIT_FRONT,
+    SPECIAL_DOORS, SPECIAL_PORTAL, STEP_HEIGHT,
     LineDef, Sector, SectorMap, SideDef, Thing, Vertex,
 )
 
@@ -1074,6 +1075,118 @@ class SectorEditor:
         self.lines[idx].tag = int(tag)
         self._after_mutate()
 
+    def portal_partner(self, idx: int) -> int | None:
+        """Index of the linked line when ``idx`` is a valid portal endpoint.
+
+        Sidedness is irrelevant: a one-sided wall and a two-sided shared edge
+        are both valid endpoints; only the symmetric ``special``/``tag`` pair
+        matters.
+        """
+        if not (0 <= idx < len(self.lines)):
+            return None
+        ld = self.lines[idx]
+        if ld.special != SPECIAL_PORTAL:
+            return None
+        other_idx = ld.tag
+        if other_idx == idx or not 0 <= other_idx < len(self.lines):
+            return None
+        other = self.lines[other_idx]
+        if other.special == SPECIAL_PORTAL and other.tag == idx:
+            return other_idx
+        return None
+
+    def set_portal_one_way(self, idx: int, one_way: bool) -> bool:
+        """Set the one-way flag on THIS line, linked or not.
+
+        The stored ``special``/``tag`` pair stays symmetric — that is the map's
+        link contract — but only a source without the flag enters the runtime
+        pair table. The setting is per-line: an unlinked wall may carry it and
+        it takes effect as soon as the line becomes a portal endpoint.
+        """
+        if not 0 <= idx < len(self.lines):
+            return False
+        ld = self.lines[idx]
+        want = bool(one_way)
+        if ld.portal_one_way == want:
+            return False
+        self._record()
+        ld.portal_one_way = want
+        self._after_mutate()
+        return True
+
+    def set_portal_exit_side(self, idx: int, side: int) -> bool:
+        """Set this line's exit side: auto/front/back, without restrictions.
+
+        ``front``/``back`` mean the destination line's sidedef fields, not the
+        winding of its vertices. The choice lives on the SOURCE line and is
+        stored even when the line is unlinked or the destination has no such
+        sidedef — the author may prepare it before linking or use it on an
+        ordinary wall. Only the three documented values are accepted.
+        """
+        if not 0 <= idx < len(self.lines):
+            return False
+        if side not in (PORTAL_EXIT_AUTO, PORTAL_EXIT_FRONT,
+                        PORTAL_EXIT_BACK):
+            return False
+        ld = self.lines[idx]
+        if ld.portal_exit_side == side:
+            return False
+        self._record()
+        ld.portal_exit_side = side
+        self._after_mutate()
+        return True
+
+    def _clear_portal_endpoint(self, idx: int) -> None:
+        """Forget only the link at ``idx`` and at its partner, if any.
+
+        One-way/exit flags belong to the LINE, not to the link: unlinking stops
+        the crossing but keeps the author's per-line settings for a later link.
+        """
+        ld = self.lines[idx]
+        if ld.special != SPECIAL_PORTAL:
+            return
+        other_idx = ld.tag
+        if (other_idx != idx and 0 <= other_idx < len(self.lines)
+                and self.lines[other_idx].special == SPECIAL_PORTAL
+                and self.lines[other_idx].tag == idx):
+            other = self.lines[other_idx]
+            other.special = 0
+            other.tag = 0
+        ld.special = 0
+        ld.tag = 0
+
+    def link_portal(self, a: int, b: int) -> list[str]:
+        """Link ANY two lines as a symmetric linear portal.
+
+        Both one-sided walls and two-sided shared edges are valid endpoints:
+        the portal is a link between two places, not a property of a wall's
+        sidedness. Both endpoints keep their own geometry/sectors; only
+        ``special``/``tag`` are written. Any link either endpoint already had is
+        removed first, so a re-link is exactly one undo step and cannot leave a
+        third line pointing back into the pair.
+        """
+        if not (0 <= a < len(self.lines)) or not (0 <= b < len(self.lines)):
+            return ["Портал: неверный номер линии"]
+        if a == b:
+            return ["Портал: нужны две разные линии"]
+        self._record()
+        for idx in (a, b):
+            self._clear_portal_endpoint(idx)
+        self.lines[a].special = SPECIAL_PORTAL
+        self.lines[a].tag = b
+        self.lines[b].special = SPECIAL_PORTAL
+        self.lines[b].tag = a
+        self._after_mutate()
+        return []
+
+    def unlink_portal(self, idx: int) -> bool:
+        if self.portal_partner(idx) is None:
+            return False
+        self._record()
+        self._clear_portal_endpoint(idx)
+        self._after_mutate()
+        return True
+
     def line_door_lock(self, idx: int) -> tuple[bool, str | None]:
         """``(is_door, lock)`` for the panel: lock is a colour word or None."""
         if not (0 <= idx < len(self.lines)):
@@ -1164,6 +1277,8 @@ class SectorEditor:
         ld = self.lines[idx]
         if ld.special == SPECIAL_DOORS and ld.back >= 0:
             return "door"
+        if self.portal_partner(idx) is not None:
+            return "portal"
         if ld.solid or ld.back < 0:
             return "wall"
         delta = self._floor_delta(idx)

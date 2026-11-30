@@ -8,6 +8,7 @@ when geometry/viewport changes) and an on-screen FPS meter.
 """
 from __future__ import annotations
 
+import math
 import os
 import time
 
@@ -20,7 +21,10 @@ from client import map_library
 from client.map_editor import ENEMY_NAMES, ITEM_NAMES
 from client.ui_layout import clip_tail, ellipsize, fit_width, layout_row
 from shared import text_map
-from shared.sector_map import KEY_LOCK_BY_ITEM, SectorMap
+from shared.sector_map import (
+    KEY_LOCK_BY_ITEM, PORTAL_EXIT_AUTO, PORTAL_EXIT_BACK, PORTAL_EXIT_FRONT,
+    SectorMap,
+)
 from shared.text_map import WALL_TEXTURE_ORDER
 
 # Key things get their own colour on the 2D overlay so a red key does not read
@@ -45,18 +49,22 @@ MAPS_DIR = map_library.MAPS_DIR
 FLAT_PALETTE = ["floor", "ceiling", "lava", "bridge", "platform"]
 THING_SPECIAL = [("player1", (90, 220, 90)), ("exit", (240, 160, 40))]
 TOOL_NAMES = {"select": "Выбор", "vertex": "Вершина", "line": "Линия",
-              "sector": "Сектор", "thing": "Объект", "stair": "Лестница"}
-# Tool keys are assigned to the first six number keys, so adding a tool must not
-# silently renumber the others: the mapping is explicit for exactly that reason.
+              "sector": "Сектор", "thing": "Объект", "stair": "Лестница",
+              "portal": "Портал"}
+# Tool keys are assigned to the number keys in insertion order, so adding a
+# tool must not silently renumber the others: the mapping is explicit.
 TOOL_KEYS = {pygame.K_1: "select", pygame.K_2: "vertex", pygame.K_3: "line",
-             pygame.K_4: "sector", pygame.K_5: "thing", pygame.K_6: "stair"}
+             pygame.K_4: "sector", pygame.K_5: "thing", pygame.K_6: "stair",
+             pygame.K_7: "portal"}
 
-# 2D overlay for each linedef kind: impassable wall, walkable step, portal
+# 2D overlay for each linedef kind: impassable wall, walkable step, ordinary
+# two-sided opening, door, and a linked linear portal.
 LINE_KINDS = {
     "wall": ((205, 208, 214), 3),
     "step": ((240, 190, 90), 2),
     "open": (CYAN, 1),
     "door": ((225, 120, 220), 4),
+    "portal": ((90, 210, 255), 4),
 }
 
 # panel layout rows (the panel must fit any window height, so the thing
@@ -117,6 +125,8 @@ class SectorEditorScreen:
         # staircase input: four world points, two per wall, then build
         self.stair_pts: list[tuple[float, float]] = []
         self.stair_rise = STAIR_RISE_DEFAULT
+        # First endpoint of a portal link, waiting for the second click.
+        self.portal_a: int | None = None
         self._pan = False
         self._pre: tuple[float, float] = (0.0, 0.0)
         self._prop_text = ""
@@ -210,11 +220,16 @@ class SectorEditorScreen:
         return pygame.Rect(status.x, status.y - h - 4, text_w, h)
 
     def _prop_height(self) -> int:
-        """Reserve room for the worst selection: 9 chips plus two text rows."""
+        """Reserve room for the worst selection: 12 chips plus two text rows.
+
+        Every two-sided line now shows the base chips, solid/door/lock chips and
+        the two per-line portal chips (one-way, exit side); a linked line adds
+        unlink. Without the extra rows the controls ran into the description.
+        """
         h = self.tiny_font.get_height()
-        chip_rows = -(-9 // 2)
+        chip_rows = -(-12 // 2)
         return (h + 4                      # header, now inside the panel
-                + chip_rows * CHIP_ROW_H   # 9 two-sided-line chips
+                + chip_rows * CHIP_ROW_H   # worst-case linedef chips
                 + 6 + FIELD_H + 2 + h      # numeric fields and their hint
                 + 3 + 2 * h + 3 + 4)       # description + contour hint + pad
 
@@ -388,6 +403,63 @@ class SectorEditorScreen:
         """Trim a label to the chip width so nothing spills over the panel."""
         return ellipsize(text, self.tiny_font, maxw)
 
+    def _portal_label(self, li: int) -> str | None:
+        """Short on-canvas label for a line with portal parameters.
+
+        The arrow shows where a crossing goes. A one-way pair labels the source
+        ``A>B`` and its destination ``B<-A``; a plain pair labels both ends
+        ``A<->B``. The forced exit side is appended only on an active source,
+        since that is the line whose sidedef it configures. An ordinary line
+        with prepared settings gets a plain ``N вых:перед/зад`` label so the
+        parameters stay visible even before a partner is linked.
+        """
+        if not (0 <= li < len(self.editor.lines)):
+            return None
+        ld = self.editor.lines[li]
+        partner = self.editor.portal_partner(li)
+        if partner is None:
+            if not ld.portal_one_way and ld.portal_exit_side == PORTAL_EXIT_AUTO:
+                return None
+            head = str(li)
+            if ld.portal_one_way:
+                head += " одно"
+            if ld.portal_exit_side == PORTAL_EXIT_FRONT:
+                head += " вых:перед"
+            elif ld.portal_exit_side == PORTAL_EXIT_BACK:
+                head += " вых:зад"
+            return head
+        other = self.editor.lines[partner]
+        if ld.portal_one_way and not other.portal_one_way:
+            head = f"{li}>{partner}"
+            active = True
+        elif other.portal_one_way and not ld.portal_one_way:
+            head = f"{li}<-{partner}"
+            active = False
+        else:
+            head = f"{li}<->{partner}"
+            active = True
+        if active and ld.portal_exit_side == PORTAL_EXIT_FRONT:
+            head += " вых:перед"
+        elif active and ld.portal_exit_side == PORTAL_EXIT_BACK:
+            head += " вых:зад"
+        return head
+
+    def _portal_side_dirs(self, li: int):
+        """Unit screen directions of the front and back sidedefs of ``li``.
+
+        ``front`` is the LEFT of the stored ``v1 -> v2`` in the map's own
+        convention; the engine's frame normal plus its sign gives that side
+        without guessing from vertex winding. A one-sided line has no back.
+        """
+        sm = self.editor.sm
+        frame = sm._line_frame(li, self.editor.lines, self.editor.verts)
+        if frame is None:
+            return None
+        sign = sm._line_front_sign(li, frame)
+        front = (frame[4] * sign, frame[5] * sign)
+        back = (-front[0], -front[1]) if self.editor.line_two_sided(li) else None
+        return front, back
+
     # ── camera ───────────────────────────────────────────────────────
     def _to_screen(self, wx: float, wy: float) -> tuple[int, int]:
         return (int(self.canvas.x + self.canvas.w / 2
@@ -422,6 +494,16 @@ class SectorEditorScreen:
         qx, qy = x1 + t * dx, y1 + t * dy
         return ((px - qx) ** 2 + (py - qy) ** 2) ** 0.5
 
+    def _pick_line(self, wx: float, wy: float) -> int | None:
+        """Nearest linedef under the cursor, independent of things/vertices."""
+        best, best_d = None, 8.0 / self.zoom
+        for i, ld in enumerate(self.editor.lines):
+            v1, v2 = self.editor.verts[ld.v1], self.editor.verts[ld.v2]
+            d = self._dist_seg(wx, wy, v1.x, v1.y, v2.x, v2.y)
+            if d < best_d:
+                best_d, best = d, i
+        return best
+
     def _pick(self, wx: float, wy: float) -> None:
         r = 14.0 / self.zoom
         best_thing = None
@@ -434,13 +516,7 @@ class SectorEditorScreen:
         if best_thing is not None:
             self._set_sel(thing=best_thing)
             return
-        best_line, best_d = None, 8.0 / self.zoom
-        for i, ld in enumerate(self.editor.lines):
-            v1, v2 = self.editor.verts[ld.v1], self.editor.verts[ld.v2]
-            d = self._dist_seg(wx, wy, v1.x, v1.y, v2.x, v2.y)
-            if d < best_d:
-                best_d = d
-                best_line = i
+        best_line = self._pick_line(wx, wy)
         if best_line is not None:
             self._set_sel(line=best_line)
             return
@@ -645,7 +721,8 @@ class SectorEditorScreen:
             # screen: backing out of a staircase with three points already
             # placed should not silently throw them away, and the second Esc
             # still goes back.
-            if self.stair_pts or self.contour or self.precious is not None:
+            if (self.stair_pts or self.contour or self.precious is not None
+                    or self.portal_a is not None):
                 self._reset_tool_state()
                 self.status = "Ввод инструмента сброшен"
                 self._dirty()
@@ -725,6 +802,27 @@ class SectorEditorScreen:
         if self.tool == "stair":
             self._stair_click(wx, wy)
             return
+        if self.tool == "portal":
+            li = self._pick_line(wx, wy)
+            if li is None:
+                self.status = "Портал: кликните по линии"
+                return
+            if self.portal_a is None:
+                self.portal_a = li
+                self._set_sel(line=li)
+                self.status = f"Портал: первая линия {li} — выберите вторую"
+            elif li == self.portal_a:
+                self.status = "Портал: выберите другую линию"
+            else:
+                errs = self.editor.link_portal(self.portal_a, li)
+                if errs:
+                    self.status = errs[0]
+                else:
+                    self.status = f"Портал: {self.portal_a} - {li}"
+                self.portal_a = None
+                self._set_sel(line=li)
+                self._dirty()
+            return
         self._pick(wx, wy)
 
     # ── stairs ───────────────────────────────────────────────────────
@@ -739,6 +837,7 @@ class SectorEditorScreen:
         self.precious = None
         self._drag_v = None
         self.stair_pts = []
+        self.portal_a = None
 
     def _stair_click(self, wx: float, wy: float) -> None:
         """Collect two points per wall, then build on the fourth."""
@@ -972,6 +1071,32 @@ class SectorEditorScreen:
                 v1, v2 = self.editor.verts[ld.v1], self.editor.verts[ld.v2]
                 self.editor.split_line_at(self.sel_line,
                                           (v1.x + v2.x) / 2, (v1.y + v2.y) / 2)
+            elif key == "oneway":
+                ld = self.editor.lines[self.sel_line]
+                want = not ld.portal_one_way
+                if self.editor.set_portal_one_way(self.sel_line, want):
+                    self.status = ("Линия: только A в B" if want
+                                   else "Линия: двунаправленная")
+                    self._dirty()
+                else:
+                    self.status = "Не удалось изменить линию"
+            elif key == "exit":
+                ld = self.editor.lines[self.sel_line]
+                cur = ld.portal_exit_side
+                want = {0: 1, 1: -1, -1: 0}[cur]
+                if self.editor.set_portal_exit_side(self.sel_line, want):
+                    label = {0: "как есть", 1: "перед", -1: "зад"}[want]
+                    self.status = f"Выход линии: {label}"
+                    self._dirty()
+                else:
+                    self.status = "Не удалось изменить выход линии"
+            elif key == "unlink":
+                if self.editor.unlink_portal(self.sel_line):
+                    self.status = "Портал снят"
+                    self.portal_a = None
+                    self._dirty()
+                else:
+                    self.status = "На этой линии нет портала"
         elif self.sel_sector is not None and self.sel_sector >= 0:
             s = self.editor.sectors[self.sel_sector]
             floating = bool(getattr(s, 'floating', False))
@@ -1306,6 +1431,54 @@ class SectorEditorScreen:
                 # a walkable step gets a lip tick so it reads as a ledge and
                 # not as a plain portal line
                 pygame.draw.line(surf, col, (a[0], a[1] + 3), (b[0], b[1] + 3), 1)
+        # A linked pair is drawn with one thin guide between its midpoints:
+        # two distant blue walls alone do not say which one leads where.
+        pairs = self.editor.sm.portal_pairs()
+        for li, lj in pairs.items():
+            if lj <= li:
+                continue
+            lda, ldb = self.editor.lines[li], self.editor.lines[lj]
+            va = self.editor.verts[lda.v1]
+            vb = self.editor.verts[lda.v2]
+            wc = self.editor.verts[ldb.v1]
+            wd = self.editor.verts[ldb.v2]
+            a = local((va.x + vb.x) / 2, (va.y + vb.y) / 2)
+            b = local((wc.x + wd.x) / 2, (wc.y + wd.y) / 2)
+            pygame.draw.line(surf, (90, 210, 255), a, b, 1)
+        # A thin guide alone is easy to miss; put the direction and the forced
+        # exit side right on the line so the parameters are visible on the map.
+        for li, ld in enumerate(self.editor.lines):
+            label = self._portal_label(li)
+            if label is None:
+                continue
+            v1, v2 = self.editor.verts[ld.v1], self.editor.verts[ld.v2]
+            sx, sy = local((v1.x + v2.x) / 2, (v1.y + v2.y) / 2)
+            tw, th = self.tiny_font.size(label)
+            box = pygame.Rect(sx + 6, sy - th - 8, tw + 8, th + 4)
+            box.clamp_ip(surf.get_rect())
+            pygame.draw.rect(surf, PANEL, box, border_radius=3)
+            pygame.draw.rect(surf, CYAN, box, 1, border_radius=3)
+            surf.blit(self.tiny_font.render(label, True, CYAN),
+                      (box.x + 4, box.y + 2))
+            dirs = self._portal_side_dirs(li)
+            if dirs is None:
+                continue
+            front, back = dirs
+            for vec, mark, col in ((front, "П", GREEN),
+                                   (back, "З", (240, 190, 90))):
+                if vec is None:
+                    continue
+                tip = (int(sx + vec[0] * 18), int(sy + vec[1] * 18))
+                pygame.draw.line(surf, col, (sx, sy), tip, 2)
+                ang = math.atan2(vec[1], vec[0])
+                wing = 5
+                p1 = (int(tip[0] - wing * math.cos(ang - 0.5)),
+                      int(tip[1] - wing * math.sin(ang - 0.5)))
+                p2 = (int(tip[0] - wing * math.cos(ang + 0.5)),
+                      int(tip[1] - wing * math.sin(ang + 0.5)))
+                pygame.draw.polygon(surf, col, (tip, p1, p2))
+                mark_surf = self.tiny_font.render(mark, True, col)
+                surf.blit(mark_surf, (tip[0] + 3, tip[1] - mark_surf.get_height() // 2))
         for v in self.editor.verts:
             a = local(v.x, v.y)
             pygame.draw.rect(surf, (250, 250, 120), (a[0] - 2, a[1] - 2, 4, 4))
@@ -1335,6 +1508,13 @@ class SectorEditorScreen:
             a = self._to_screen(*self._vertex_xy(ld.v1))
             b = self._to_screen(*self._vertex_xy(ld.v2))
             pygame.draw.line(surface, ACCENT, a, b, 3)
+        if self.tool == "portal" and self.portal_a is not None \
+                and 0 <= self.portal_a < len(self.editor.lines):
+            ld = self.editor.lines[self.portal_a]
+            va, vb = self.editor.verts[ld.v1], self.editor.verts[ld.v2]
+            a = self._to_screen(va.x, va.y)
+            b = self._to_screen(vb.x, vb.y)
+            pygame.draw.line(surface, (90, 210, 255), a, b, 6)
         if self.tool == "sector":
             for li in self.contour:
                 if 0 <= li < len(self.editor.lines):
@@ -1399,6 +1579,25 @@ class SectorEditorScreen:
                 if is_door:
                     self._prop_text = (f"дверь: ключ {lock}" if lock
                                        else "дверь: без ключа")
+            # Portal parameters belong to the line, not to a link or a sector:
+            # show them for every selected linedef, including an ordinary wall
+            # outside any portal pair. The settings simply stay dormant until
+            # a partner is linked.
+            chips["oneway"] = ("однонаправленный"
+                               if ld.portal_one_way
+                               else "двунаправленный")
+            exit_side = ld.portal_exit_side
+            chips["exit"] = {
+                0: "выход: как есть",
+                1: "выход: перед",
+                -1: "выход: зад",
+            }[exit_side]
+            partner = self.editor.portal_partner(self.sel_line)
+            if partner is not None:
+                chips["unlink"] = "снять портал"
+                self._prop_text = f"портал: линия {partner}"
+            elif ld.portal_one_way or exit_side != PORTAL_EXIT_AUTO:
+                self._prop_text = "настройки на этой линии (связи нет)"
         elif self.sel_sector is not None and self.sel_sector >= 0:
             s = self.editor.sectors[self.sel_sector]
             floating = bool(getattr(s, 'floating', False))

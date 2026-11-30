@@ -22,7 +22,8 @@ Grammar (case-insensitive keywords, ``#`` starts a comment)::
         потол_текстура ИМЯ, стена ИМЯ, текстура ИМЯ, текстура_верх ИМЯ,
         текстура_низ ИМЯ, тег N, триггер тип ТИП [тег N], парит да|нет
     параметры СТЕНА: текстура ИМЯ, стена ИМЯ, текстура_верх ИМЯ,
-        текстура_низ ИМЯ, тег N, триггер тип ТИП [тег N]
+        текстура_низ ИМЯ, тег N, триггер тип ТИП [тег N],
+        однонаправленный, выход как_есть|перед|зад
     параметры вещи: направление N, высота Z
 
 Contours of three corners must be closed explicitly (repeat the first corner
@@ -33,7 +34,10 @@ same holds for everything a map places except ``ИГРОК`` (the spawn the serv
 really uses).  The mechanic words of ``триггер тип ...`` are ``SPECIAL_NAMES``
 (``нет``, ``рычаг``, ``дверь``, ``выход``, ``платформа``, ``лифт``, ``шипы``,
 ``мост``, ``телепорт``, ``секрет``); a raw number is accepted as well.
-Textures and thing types are the ones the engine knows
+For a ``телепорт`` wall, ``однонаправленный`` removes its reverse crossing and
+``выход перед|зад`` forces the landing side of the paired wall (``как_есть``
+is the original face-preserving behaviour). Textures and thing types are the
+ones the engine knows
 (``engine/textures.py`` / ``client/map_editor.py``), mirrored here so this
 module stays stdlib-only.
 """
@@ -44,7 +48,9 @@ from pathlib import Path
 
 from shared.sector_map import (
     DOOR_TEXTURE_BY_LOCK, DOOR_TEXTURE_NONE, KEY_LOCK_BY_ITEM, KEY_TYPES,
-    MIN_PLATFORM_THICKNESS, SPECIAL_DOORS,
+    MIN_PLATFORM_THICKNESS, PORTAL_EXIT_AUTO, PORTAL_EXIT_BACK,
+    PORTAL_EXIT_BACK_FLAG, PORTAL_EXIT_FRONT, PORTAL_EXIT_FRONT_FLAG,
+    PORTAL_FLAG_ONE_WAY, SPECIAL_DOORS, SPECIAL_PORTAL,
     LineDef, Sector, SectorMap, SideDef, Thing, Vertex,
 )
 
@@ -266,7 +272,7 @@ class _Room:
 
 class _Wall:
     __slots__ = ("line", "x1", "y1", "x2", "y2", "upper", "mid", "lower",
-                 "special", "tag", "solid")
+                 "special", "tag", "solid", "one_way", "exit_side")
 
     def __init__(self, line: int, x1: float, y1: float, x2: float, y2: float):
         self.line = line
@@ -280,6 +286,8 @@ class _Wall:
         self.special = 0
         self.tag = 0
         self.solid = False
+        self.one_way = False
+        self.exit_side = PORTAL_EXIT_AUTO
 
 
 class _Thing:
@@ -308,7 +316,7 @@ _ROOM_PARAM_HELP = "пол, потолок, свет, пол_текстура, �
                    "стена, текстура, текстура_верх, текстура_низ, тег, " \
                    "триггер, парит"
 _WALL_PARAM_HELP = "текстура, стена, текстура_верх, текстура_низ, тег, " \
-                   "триггер, сплошная, замок"
+                   "триггер, сплошная, замок, однонаправленный, выход"
 _THING_PARAM_HELP = "направление, высота"
 
 _KEYWORDS = frozenset((
@@ -317,6 +325,7 @@ _KEYWORDS = frozenset((
     "аптечка", "патроны", "вещь", "пол", "потолок", "свет", "пол_текстура",
     "потол_текстура", "текстура_верх", "текстура_низ", "тег", "триггер",
     "направление", "высота", "сплошная", "замок", "парит",
+    "однонаправленный", "выход",
 ))
 
 _KEY_COLOR_KNOWN = "красный, жёлтый, синий, нет"
@@ -534,6 +543,21 @@ def _wall_param(wall: _Wall, kw: str, args: list[str], lineno: int,
         lock = _key_color(_arg(args, lineno, what, "замок"), lineno, what)
         wall.special = SPECIAL_DOORS
         wall.mid = DOOR_TEXTURE_BY_LOCK.get(lock, DOOR_TEXTURE_NONE)
+    elif kw == "однонаправленный":
+        if args:
+            raise TextMapError(lineno, f"{what}: «однонаправленный» не "
+                                       f"принимает значений")
+        wall.one_way = True
+    elif kw == "выход":
+        value = _arg(args, lineno, what, "выход").lower()
+        if value not in ("как_есть", "перед", "зад"):
+            raise TextMapError(
+                lineno, f"{what}: «выход» принимает как_есть, перед или зад")
+        wall.exit_side = {
+            "как_есть": PORTAL_EXIT_AUTO,
+            "перед": PORTAL_EXIT_FRONT,
+            "зад": PORTAL_EXIT_BACK,
+        }[value]
     else:
         raise TextMapError(lineno, f"{what} не подходит к СТЕНЕ "
                                    f"(допустимо: {_WALL_PARAM_HELP})")
@@ -574,6 +598,16 @@ def _trigger(args: list[str], lineno: int, what: str,
     return special, tag
 
 
+def _portal_flags(wall: _Wall) -> int:
+    """Extra linedef flags declared by the portal parameters of a wall."""
+    flags = PORTAL_FLAG_ONE_WAY if wall.one_way else 0
+    if wall.exit_side == PORTAL_EXIT_FRONT:
+        flags |= PORTAL_EXIT_FRONT_FLAG
+    elif wall.exit_side == PORTAL_EXIT_BACK:
+        flags |= PORTAL_EXIT_BACK_FLAG
+    return flags
+
+
 def _check_floating_rooms(doc: _Document) -> None:
     """Validate ``парит да`` rooms before any geometry is built.
 
@@ -599,10 +633,14 @@ class _Builder:
     def __init__(self):
         self.sm = SectorMap()
         self._verts: dict[tuple[float, float], int] = {}
-        # undirected edge key -> linedef indices.  Most edges have one; an
-        # overlapping same-side pair (allowed for floating slabs) creates a
-        # coincident same-direction linedef, so the value is a list.
+        # undirected edge key -> linedef indices.  Most edges have one; two
+        # contours can still ask for the same direction, so the value is a
+        # list until the second sector is attached as the line's back.
         self._lines: dict[tuple[int, int], list[int]] = {}
+        # Lines whose front side came from a hole contour.  When an outer
+        # room asks for that same direction, the hole outline was written
+        # with the wrong winding: the room has to take the front instead.
+        self._hole_front: set[int] = set()
         self._names: list[str] = []
 
     def vertex(self, x: float, y: float) -> int:
@@ -691,28 +729,38 @@ class _Builder:
 
     def _add_loop(self, points: list[tuple[float, float]], room: _Room,
                   si: int, ci: int, *, hole: bool) -> None:
-        cx = sum(p[0] for p in points) / len(points)
-        cy = sum(p[1] for p in points) / len(points)
+        # `render()` writes each contour in the exact direction its linedefs
+        # are traversed, so the written order is authoritative.  Guessing the
+        # winding from the centroid broke round-trips on non-convex rooms and
+        # made shared edges collapse into duplicate one-sided linedefs.
         ids = [self.vertex(x, y) for x, y in points]
         lines = room.contour_lines[ci]
         n = len(ids)
         for i in range(n):
             j = (i + 1) % n
-            (ax, ay), (bx, by) = points[i], points[j]
-            cross = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
-            keep = cross > 0 if hole else cross < 0
-            v1, v2 = (ids[i], ids[j]) if keep else (ids[j], ids[i])
+            v1, v2 = ids[i], ids[j]
             key = (v1, v2) if v1 <= v2 else (v2, v1)
             lis = self._lines.get(key)
             where = lines[i] if i < len(lines) else room.line
             if not lis:
                 side = self.side(room.upper, room.mid, room.lower, si)
                 self.sm.linedefs.append(LineDef(v1, v2, front=side))
-                self._lines[key] = [len(self.sm.linedefs) - 1]
+                li = len(self.sm.linedefs) - 1
+                self._lines[key] = [li]
+                if ci:
+                    self._hole_front.add(li)
                 continue
-            # Opposite direction + free back -> normal two-sided portal.
+            # A shared edge normally has opposite directions on the two
+            # contours.  A hole outline (or two slabs with the same border)
+            # can instead want the SAME direction: both fronts then look at
+            # one geometric side.  A second coincident one-sided linedef is
+            # invalid and blocks movement, so in that case the new sector
+            # becomes the existing linedef's back, exactly as the editor
+            # resolves such borders when it saves .mt1.
             opp_free = None
             opp_taken = None
+            same_free = None
+            same_taken = None
             same_sector = False
             for li in lis:
                 ld = self.sm.linedefs[li]
@@ -726,23 +774,40 @@ class _Builder:
                 elif (v1, v2) == (ld.v1, ld.v2):
                     if self.sm.sidedefs[ld.front].sector == si:
                         same_sector = True
+                    elif ld.back < 0:
+                        same_free = li
+                    elif self.sm.sidedefs[ld.back].sector == si:
+                        same_sector = True
+                    else:
+                        same_taken = li
             if same_sector:
                 continue
             if opp_free is not None:
                 ld = self.sm.linedefs[opp_free]
                 ld.back = self.side(room.upper, room.mid, room.lower, si)
                 continue
-            if opp_taken is not None:
-                ld = self.sm.linedefs[opp_taken]
+            if same_free is not None:
+                ld = self.sm.linedefs[same_free]
+                if same_free in self._hole_front and not ci:
+                    # Hand-written hole contours are often wound like the
+                    # rooms inside them.  Reverse that one line: the outer
+                    # sector keeps the front (as the model convention wants)
+                    # while the room inside gets a back edge in its written
+                    # direction.  Canonical contours already disagree in
+                    # direction and take the `opp_free` path above.
+                    ld.v1, ld.v2 = ld.v2, ld.v1
+                ld.back = self.side(room.upper, room.mid, room.lower, si)
+                continue
+            taken = opp_taken if opp_taken is not None else same_taken
+            if taken is not None:
+                ld = self.sm.linedefs[taken]
                 other = self._names[self.sm.sidedefs[ld.back].sector]
                 raise TextMapError(
                     where,
                     f"грань «{other}»/«{room.name}»: третья комната "
                     f"на одной стене невозможна")
-            # Same direction, different sector (overlapping/slab contact).
-            # One linedef cannot face two sectors on the same geometric side;
-            # create a coincident same-direction linedef so both rooms keep a
-            # valid border.
+            # Defensive fallback for an unexpected line table state: the
+            # normal paths above cover every coincident edge.
             side = self.side(room.upper, room.mid, room.lower, si)
             self.sm.linedefs.append(LineDef(v1, v2, front=side))
             lis.append(len(self.sm.linedefs) - 1)
@@ -754,6 +819,11 @@ class _Builder:
             raise TextMapError(
                 wall.line, f"СТЕНА: концы ({_fmt(wall.x1)}, {_fmt(wall.y1)})"
                            f" и ({_fmt(wall.x2)}, {_fmt(wall.y2)}) совпадают")
+        # Portal parameters are per-line settings: they may be declared on an
+        # ordinary wall and take effect only if that line later gets a portal
+        # trigger. No sidedef or partner check belongs here — the editor lets
+        # the author prepare settings before linking.
+        flags = _portal_flags(wall)
         key = (a, b) if a <= b else (b, a)
         lis = self._lines.get(key)
         if lis:
@@ -766,6 +836,7 @@ class _Builder:
                     ld.special = wall.special
                 if wall.tag:
                     ld.tag = wall.tag
+                ld.flags |= flags
                 if ld.back >= 0:
                     any_portal = True
             if wall.solid:
@@ -796,7 +867,7 @@ class _Builder:
         back_side = (self.side(wall.upper, wall.mid, wall.lower, back)
                      if back >= 0 else -1)
         ld = LineDef(
-            a, b, special=wall.special, tag=wall.tag,
+            a, b, flags=flags, special=wall.special, tag=wall.tag,
             front=self.side(wall.upper, wall.mid, wall.lower, front),
             back=back_side,
         )
@@ -1070,6 +1141,41 @@ def render(sm: SectorMap) -> str:
         if _line_matches_room(sm, indexes[0], front, back, defaults):
             covered.add(indexes[0])
 
+    # ``tag`` is an ARRAY INDEX, but parse() rebuilds linedefs in its own
+    # order: room contours first (a shared edge attaches to the existing line
+    # instead of appending a new one), then explicit walls. A portal wall is
+    # always explicit (its special/tag keep it out of ``covered``), yet it may
+    # lie on a contour edge and thus reuse that edge's parsed index. Emit the
+    # number the parser will assign, not the in-memory index, or the link
+    # silently points at an unrelated wall.
+    parsed_edges: dict[tuple[tuple[float, float], tuple[float, float]], int] = {}
+    parsed_index: dict[int, int] = {}
+    next_line = 0
+
+    def _edge(a: int, b: int) -> tuple[tuple[float, float], tuple[float, float]]:
+        pa = (sm.verts[a].x, sm.verts[a].y)
+        pb = (sm.verts[b].x, sm.verts[b].y)
+        return (pa, pb) if pa <= pb else (pb, pa)
+
+    for loops in contours:
+        for loop in loops:
+            n = len(loop)
+            for i in range(n):
+                key = _edge(loop[i], loop[(i + 1) % n])
+                if key not in parsed_edges:
+                    parsed_edges[key] = next_line
+                    next_line += 1
+    for i, ld in enumerate(sm.linedefs):
+        if i in covered:
+            continue
+        key = _edge(ld.v1, ld.v2)
+        index = parsed_edges.get(key)
+        if index is None:
+            index = next_line
+            next_line += 1
+            parsed_edges[key] = index
+        parsed_index[i] = index
+
     for si, loops in enumerate(contours):
         if not loops:
             continue
@@ -1143,8 +1249,16 @@ def render(sm: SectorMap) -> str:
                 out.append(f"текстура_низ {sd.lower}")
         if ld.special:
             out.append(f"триггер тип {_special_name(ld.special)}")
-        if ld.tag:
+        if ld.special == SPECIAL_PORTAL:
+            out.append(f"тег {parsed_index.get(ld.tag, ld.tag)}")
+        elif ld.tag:
             out.append(f"тег {ld.tag}")
+        if ld.portal_one_way:
+            out.append("однонаправленный")
+        if ld.portal_exit_side == PORTAL_EXIT_FRONT:
+            out.append("выход перед")
+        elif ld.portal_exit_side == PORTAL_EXIT_BACK:
+            out.append("выход зад")
         if ld.solid:
             out.append("сплошная")
         out.append("")
