@@ -17,19 +17,22 @@ from shared.components import (
     Stats,
 )
 from shared.map_data import GameMap, TILE
-from shared.sector_map import SectorMap, KEY_BITS
-from shared.combat import USE_REASON_OK, USE_REASON_CODES
+from shared.sector_map import SectorMap, KEY_BITS, EYE_HEIGHT, ACTOR_HEIGHT
+from shared.combat import (
+    DEFAULT_TICK_RATE, USE_REASON_OK, USE_REASON_CODES,
+    fps60_per_tick, ms_to_ticks, normalize_angle, tick_interval,
+    validate_tick_rate,
+)
 from server.game_data import (
     PLAYER_RADIUS, PLAYER_MAX_HP, ENEMY_DB, ENEMY_RADIUS,
     ENEMY_DETECT_RANGE, ENEMY_ALERT_AOE, ENEMY_MELEE_COOLDOWN,
-    MELEE_RANGE, RANGED_DB, SPAWN_POOL, CORPSE_LIFETIME,
-    EXIT_RADIUS, PVP_MATCH_TICKS,
-    TICK_RATE, TICK_INTERVAL, FPS_60, MAX_PLAYER_PROJ, MAX_ENEMY_PROJ,
-    IMPACT_TTL, MAX_IMPACTS,
-    BALL_SUB_STEP, INFIGHT_TICKS, MAX_MOVE_STEP_PX,
-    ITEM_DB, ITEM_PICKUP_DIST,
-    ARMOR_MAX, AMMO_KEYS, AMMO_MAX, WPN,
-    DOOR_OPEN_TICKS, DOOR_HOLD_TICKS, DOOR_CLOSE_TICKS, DOOR_USE_DIST,
+    MELEE_RANGE, SPAWN_POOL, EXIT_RADIUS,
+    MAX_PLAYER_PROJ, MAX_ENEMY_PROJ, MAX_IMPACTS,
+    BALL_SUB_STEP, ITEM_DB, ITEM_PICKUP_DIST,
+    ARMOR_MAX, AMMO_KEYS, AMMO_MAX, WPN, DOOR_USE_DIST,
+    corpse_lifetime, dash_cooldown_ticks, dash_ticks, door_close_ticks,
+    door_hold_ticks, door_open_ticks, impact_ttl, infight_ticks,
+    item_spec, max_move_step_px, pvp_match_ticks, ranged_db,
 )
 from server.weapons import _damage_enemy
 
@@ -52,6 +55,12 @@ DOOR_POINT_RADIUS = BALL_SUB_STEP * 0.5
 # the .mt1 geometry; the client already draws the map, so the server reads it
 # to count and award a secret the first time a player steps inside one.
 SECRET_SPECIAL = 9
+
+# A portal exit is offset a fraction of a pixel into the destination room:
+# ``portal_transform`` lands exactly one actor radius from the threshold, and
+# a floating-point hair under that distance would make ``can_move_px`` reject
+# the spawn as "inside the wall".
+PORTAL_EXIT_MARGIN = 0.5
 
 
 def _spawn_px(spawns: list[tuple[float, float]]) -> tuple[float, float]:
@@ -79,7 +88,27 @@ def _turn_toward(current: float, target: float, max_step: float) -> float:
 
 class GameWorld:
     def __init__(self, mode: str = 'pve',
-                 game_map: GameMap | SectorMap | None = None):
+                 game_map: GameMap | SectorMap | None = None,
+                 tick_rate: int = DEFAULT_TICK_RATE):
+        # One authoritative rate per world. Every tick-denominated duration and
+        # px-per-tick speed is derived from it so changing --fps preserves real
+        # time instead of silently shortening or stretching the game.
+        self.tick_rate = validate_tick_rate(tick_rate)
+        self.tick_interval = tick_interval(self.tick_rate)
+        self.max_move_step_px = max_move_step_px(self.tick_rate)
+        self.dash_ticks = dash_ticks(self.tick_rate)
+        self.dash_cooldown_ticks = dash_cooldown_ticks(self.tick_rate)
+        self.door_open_ticks = door_open_ticks(self.tick_rate)
+        self.door_hold_ticks = door_hold_ticks(self.tick_rate)
+        self.door_close_ticks = door_close_ticks(self.tick_rate)
+        self.melee_cooldown_ticks = ms_to_ticks(
+            ENEMY_MELEE_COOLDOWN, self.tick_rate)
+        self.enemy_turn_step = ENEMY_TURN_RATE * self.tick_interval
+        self.infight_ticks = infight_ticks(self.tick_rate)
+        self.impact_ttl = impact_ttl(self.tick_rate)
+        self.corpse_lifetime = corpse_lifetime(self.tick_rate)
+        self.ranged_db = ranged_db(self.tick_rate)
+
         self.entities = EntityManager()
         self.game_map = game_map if game_map is not None else GameMap()
         self.tick: int = 0
@@ -102,7 +131,8 @@ class GameWorld:
         self.match_phase: str = 'playing'
         self.winner_id: int = 0
         # PvP clock in ticks; 0 (and unused) in PvE.
-        self.pvp_match_ticks: int = PVP_MATCH_TICKS if mode == 'pvp' else 0
+        self.pvp_match_ticks: int = (
+            pvp_match_ticks(self.tick_rate) if mode == 'pvp' else 0)
         # Exit thing position (px) or None for a map without one -- such a map
         # stays endless (spec: map without exit never finishes by exit).
         self.exit_pos: tuple[float, float] | None = self._read_exit_pos()
@@ -137,6 +167,25 @@ class GameWorld:
         # Last "use" decision per player_id, for the advisory snapshot byte.
         self._use_reason: dict[int, int] = {}
         self._init_doors()
+
+        # Linear portals: a symmetric pair of linedefs of any sidedness.  The map is
+        # immutable and shared between parties, so both the partner table and
+        # each line frame are built once per world, not per tick/sub-step.
+        portal_lister = getattr(self.game_map, 'portal_pairs', None)
+        self._portal_pairs: dict[int, int] = (
+            portal_lister() if portal_lister is not None else {})
+        self._portal_frames: dict[int, tuple] = {}
+        self._portal_front_signs: dict[int, int] = {}
+        line_frame = getattr(self.game_map, '_line_frame', None)
+        front_sign = getattr(self.game_map, '_line_front_sign', None)
+        for li in self._portal_pairs:
+            frame = line_frame(li, self.game_map.linedefs,
+                               self.game_map.verts) if line_frame else None
+            if frame is not None:
+                self._portal_frames[li] = frame
+                if front_sign is not None:
+                    self._portal_front_signs[li] = front_sign(li, frame)
+        self._portal_used: set[int] = set()
 
     # ------------------------------------------------------------------
     #  Player management
@@ -221,7 +270,7 @@ class GameWorld:
     def get_match_state(self) -> dict:
         """Trailing match block for WORLD_STATE (phase/winner/clock/secrets)."""
         if self.mode == 'pvp':
-            time_left = max(0, self.pvp_match_ticks) // TICK_RATE
+            time_left = max(0, self.pvp_match_ticks) // self.tick_rate
         else:
             time_left = 0
         return {
@@ -357,7 +406,8 @@ class GameWorld:
             self._add_enemy(etype, sx, sy, random.uniform(0, 2 * math.pi))
 
     def _add_enemy(self, etype: str, x: float, y: float, angle: float,
-                   tick_rate: float = TICK_RATE) -> None:
+                   tick_rate: int | None = None) -> None:
+        rate = self.tick_rate if tick_rate is None else validate_tick_rate(tick_rate)
         db = ENEMY_DB[etype]
         self._enemy_id_seq += 1
         self.enemies.append({
@@ -367,7 +417,7 @@ class GameWorld:
             't': etype,
             'hp': db['hp'],
             'max_hp': db['hp'],
-            'spd': db['spd'] * (FPS_60 / tick_rate),
+            'spd': fps60_per_tick(db['spd'], rate),
             'col': db['col'],
             'a': True,
             'dying': 0,
@@ -481,25 +531,25 @@ class GameWorld:
         for d in self.doors.values():
             phase = d['phase']
             if phase == 'opening':
-                d['progress'] += 1.0 / DOOR_OPEN_TICKS
+                d['progress'] += 1.0 / self.door_open_ticks
                 if d['progress'] >= 1.0:
                     d['progress'] = 1.0
                     d['phase'] = 'open'
-                    d['hold'] = DOOR_HOLD_TICKS
+                    d['hold'] = self.door_hold_ticks
             elif phase == 'open':
                 d['hold'] -= 1
                 if d['hold'] <= 0:
                     # Never shut on an actor standing in the gap: wait another
                     # full hold window instead (Doom door behaviour).
                     if self._door_obstructed(d['li']):
-                        d['hold'] = DOOR_HOLD_TICKS
+                        d['hold'] = self.door_hold_ticks
                     else:
                         d['phase'] = 'closing'
             elif phase == 'closing':
                 if self._door_obstructed(d['li']):
                     d['phase'] = 'opening'
                 else:
-                    d['progress'] -= 1.0 / DOOR_CLOSE_TICKS
+                    d['progress'] -= 1.0 / self.door_close_ticks
                     if d['progress'] <= 0.0:
                         d['progress'] = 0.0
                         d['phase'] = 'closed'
@@ -599,7 +649,7 @@ class GameWorld:
                 return USE_REASON_LOCKED
         # Open it, or restart the hold if it is already open/opening.
         if d['phase'] == 'open':
-            d['hold'] = DOOR_HOLD_TICKS
+            d['hold'] = self.door_hold_ticks
         elif d['phase'] != 'opening':
             d['phase'] = 'opening'
         self._use_reason[pl.player_id] = USE_REASON_OK
@@ -622,19 +672,15 @@ class GameWorld:
             return self.game_map.can_move_px(x, y, r, self._blocked_doors)
         return self.game_map.can_move_px(x, y, r)
 
-    def has_los_px(self, x1: float, y1: float, x2: float, y2: float) -> bool:
+    def has_los_px(self, x1: float, y1: float, x2: float, y2: float,
+                   z1: float | None = None, z2: float | None = None) -> bool:
         if self._blocked_doors:
-            return self.game_map.has_los_px(x1, y1, x2, y2, self._blocked_doors)
-        return self.game_map.has_los_px(x1, y1, x2, y2)
+            return self.game_map.has_los_px(x1, y1, x2, y2, self._blocked_doors, z1=z1, z2=z2)
+        return self.game_map.has_los_px(x1, y1, x2, y2, z1=z1, z2=z2)
 
-    def is_wall_px(self, x: float, y: float) -> bool:
-        """Solid for projectiles/hitscans: void OR a shut/moving door plane.
-
-        ``is_wall_px`` only sees void, so a point just past a closed door lies in
-        the neighbouring (walkable) sector and would let a bullet through; the
-        door segment is tested explicitly.
-        """
-        if self.game_map.is_wall_px(x, y):
+    def is_wall_px(self, x: float, y: float, z: float | None = None) -> bool:
+        """Solid for projectiles/hitscans: void/slab OR a shut/moving door plane."""
+        if self.game_map.is_wall_px(x, y, z):
             return True
         if self._blocked_doors:
             door_hit = getattr(self.game_map, 'door_hit_px', None)
@@ -680,7 +726,10 @@ class GameWorld:
     #  Movement (smooth per-axis sliding, ROUT_II_III model)
     # ------------------------------------------------------------------
     def _apply_movement(self) -> None:
-        for _eid, comps in self.entities.query(Position, Velocity, Collider):
+        # One teleport per entity per tick: without this a diagonal dash could
+        # cross a portal on X and immediately cross its partner on Y.
+        self._portal_used.clear()
+        for eid, comps in self.entities.query(Position, Velocity, Collider):
             pos: Position = comps[Position]
             vel: Velocity = comps[Velocity]
             r = comps[Collider].radius
@@ -689,10 +738,11 @@ class GameWorld:
             # MAX_MOVE_STEP_PX -- i.e. every ordinary walking step -- take the
             # single-check fast path and pay no extra cost; longer steps are
             # split into equal sub-steps and stop at the first blocked one.
+            moved = False
             if vel.dx != 0.0:
-                self._advance_axis(pos, vel.dx, r, 0)
-            if vel.dy != 0.0:
-                self._advance_axis(pos, vel.dy, r, 1)
+                moved = self._advance_axis(pos, vel.dx, r, 0, eid)
+            if vel.dy != 0.0 and not moved:
+                moved = self._advance_axis(pos, vel.dy, r, 1, eid)
             vel.dx = 0.0
             vel.dy = 0.0
 
@@ -716,30 +766,181 @@ class GameWorld:
             return 0.0
         return support_at(x, y, pos.z)
 
+    def _portal_hit(self, li: int, x0: float, y0: float,
+                    x1: float, y1: float, r: float
+                    ) -> tuple[float, float, int] | None:
+        """First point where ``(x0,y0) -> (x1,y1)`` reaches portal line ``li``.
+
+        The actor centre stops one radius short of a solid line plane, so the
+        trigger is the offset line ``d = ±r``, not ``d = 0``. The sign selects
+        the approached face: a one-sided wall has only ``+r``, a two-sided
+        portal has both and preserves the face on the way out. This is a swept
+        test over every movement sub-step: a dash covers 75 px/tick and would
+        otherwise skip the threshold entirely. The tangent interval check keeps
+        a step that merely passes the line's extension from firing.
+        """
+        frame = self._portal_frames.get(li)
+        if frame is None:
+            return None
+        ax, ay, tx, ty, nx, ny, length = frame
+        d0 = (x0 - ax) * nx + (y0 - ay) * ny
+        d1 = (x1 - ax) * nx + (y1 - ay) * ny
+        if d0 >= 0.0:
+            side, target = 1, r
+            if d0 < target - 1e-6 or d1 > target or d1 >= d0:
+                return None
+        else:
+            side, target = -1, -r
+            if d0 > target + 1e-6 or d1 < target or d1 <= d0:
+                return None
+        den = d0 - d1
+        if abs(den) <= 1e-12:
+            return None
+        t = (d0 - target) / den
+        if t < 0.0 or t > 1.0:
+            return None
+        hx = x0 + (x1 - x0) * t
+        hy = y0 + (y1 - y0) * t
+        u = ((hx - ax) * tx + (hy - ay) * ty) / length
+        if u < 0.0 or u > 1.0:
+            return None
+        return hx, hy, side
+
+    def _try_portal(self, eid: int, pos: Position, x0: float, y0: float,
+                    x1: float, y1: float, r: float) -> tuple[float, float] | bool | None:
+        """Teleport across a crossed portal; return the landing point on success.
+
+        ``False`` means "crossed a portal but the destination is unusable" —
+        the caller must still stop, otherwise the actor would walk through the
+        wall it just failed to leave.  ``None`` means no crossing at all.
+        """
+        if eid in self._portal_used or not self._portal_pairs:
+            return None
+        hit = None
+        src = -1
+        for li in self._portal_pairs:
+            found = self._portal_hit(li, x0, y0, x1, y1, r)
+            if found is None:
+                continue
+            # A one-way portal is active only from the source's FRONT face.
+            # From the other face the line stays an ordinary doorway: walking
+            # through it into the neighbouring room is not a reverse teleport.
+            if (self.game_map.linedefs[li].portal_one_way
+                    and found[2] * self._portal_front_signs.get(li, 1) < 0):
+                continue
+            hit, src = found, li
+            break
+        if hit is None:
+            return None
+        hx, hy, side = hit
+        self._portal_used.add(eid)
+        rot = self.entities.get_component(eid, Rotation)
+        if rot is None:
+            return False
+        moved = self.game_map.portal_transform(
+            src, hx, hy, rot.angle, False, self._portal_pairs)
+        if moved is None:
+            return False
+        x2, y2, a2 = moved
+        dst = self._portal_pairs[src]
+        dst_frame = self._portal_frames.get(dst)
+        if dst_frame is not None:
+            # Step off the threshold. The transform is a similarity: the
+            # source crossing distance (one radius) is scaled by
+            # len(dst)/len(src). For a ONE-SIDED destination that ratio can
+            # put the landing INSIDE the actor-radius exclusion around the
+            # blocking line, so a fixed margin is not enough and the crossing
+            # is refused by can_move_px(). Push along the destination normal
+            # until the actor actually clears that line. A two-sided opening
+            # is passable and keeps the exact transformed landing.
+            # The side is read from the landing itself: portal_transform()
+            # may have dropped a forced exit that pointed into the void, so
+            # asking the raw flag again would push the actor further into it.
+            bx, by, _tx, _ty, dnx, dny, _dl = dst_frame
+            dist = (x2 - bx) * dnx + (y2 - by) * dny
+            landing_side = 1.0 if dist >= 0.0 else -1.0
+            if self.game_map.line_blocks(dst):
+                clearance = landing_side * dist
+                need = r + PORTAL_EXIT_MARGIN
+                if clearance < need:
+                    push = (need - clearance) * landing_side
+                    x2 += push * dnx
+                    y2 += push * dny
+            else:
+                x2 += landing_side * dnx * PORTAL_EXIT_MARGIN
+                y2 += landing_side * dny * PORTAL_EXIT_MARGIN
+        if not self.can_move_px(x2, y2, r):
+            return False
+        # Never carry the source z across a height gap: a portal may join two
+        # floors far apart, and support_at() from the old z would refuse.
+        base = self._ground_z(x2, y2)
+        support_at = getattr(self.game_map, 'support_at', None)
+        z2 = support_at(x2, y2, base) if support_at is not None else 0.0
+        if z2 is None:
+            return False
+        pos.x, pos.y, pos.z = x2, y2, z2
+        rot.angle = normalize_angle(a2)
+        dash = self.entities.get_component(eid, Dash)
+        if dash is not None:
+            dash.ticks = 0
+        player = self.entities.get_component(eid, Player)
+        if player is not None and player.state == 3:
+            player.state = 0
+        return x2, y2
+
     def _advance_axis(self, pos: Position, step: float, r: float,
-                      axis: int) -> None:
+                      axis: int, eid: int | None = None) -> bool:
         """Advance ``pos`` along one axis by ``step``, stopping at the first
         blocked sub-step.  Axes stay independent, so wall sliding is preserved.
+
+        Returns ``True`` when the actor was teleported so ``_apply_movement``
+        can stop the other axis and clear velocity for this tick.
         """
         cur = pos.x if axis == 0 else pos.y
         a = abs(step)
-        if a <= MAX_MOVE_STEP_PX:
-            z = self._step_free(pos, cur + step, r, axis)
+        if a <= self.max_move_step_px:
+            nxt = cur + step
+            if axis == 0:
+                p0, p1 = (cur, pos.y), (nxt, pos.y)
+            else:
+                p0, p1 = (pos.x, cur), (pos.x, nxt)
+            if eid is not None:
+                hit = self._try_portal(
+                    eid, pos, p0[0], p0[1], p1[0], p1[1], r)
+                if hit is not False and hit is not None:
+                    return True
+                if hit is False:
+                    # Crossed a portal whose landing is unusable: keep the
+                    # actor on this side instead of walking through the wall.
+                    return False
+            z = self._step_free(pos, nxt, r, axis)
             if z is not None:
-                self._set_axis(pos, cur + step, axis)
+                self._set_axis(pos, nxt, axis)
                 pos.z = z
-            return
-        n = int(math.ceil(a / MAX_MOVE_STEP_PX))
+            return False
+        n = int(math.ceil(a / self.max_move_step_px))
         sub = step / n
         start = cur
         for i in range(1, n + 1):
             nxt = start + sub * i
+            other = pos.y if axis == 0 else pos.x
+            prev = cur if axis == 0 else pos.y
+            if eid is not None:
+                if axis == 0:
+                    hit = self._try_portal(eid, pos, prev, other, nxt, other, r)
+                else:
+                    hit = self._try_portal(eid, pos, other, prev, other, nxt, r)
+                if hit is not False and hit is not None:
+                    return True
+                if hit is False:
+                    return False
             z = self._step_free(pos, nxt, r, axis)
             if z is None:
                 break
             self._set_axis(pos, nxt, axis)
             pos.z = z
             cur = nxt
+        return False
 
     def _ground_z(self, x: float, y: float) -> float:
         """Host floor under a point: camera, spawn and item heights."""
@@ -747,17 +948,18 @@ class GameWorld:
         return float(floor_under(x, y)) if floor_under is not None else 0.0
 
     def _enemy_step_ok(self, en: dict, nx: float, ny: float) -> float | None:
-        """Enemy move: same plan-view test, but the slab top is not a support.
+        """Enemy move: plan-view test plus height/support check.
 
-        Enemies do not plan a climb and must not end up on a slab they cannot
-        be reached on; they still walk under it when the clearance fits.
+        Enemies can step onto floating platforms the same way players can
+        (step-height limited), while still being able to pass under slabs when
+        there is clearance.
         """
         if not self.can_move_px(nx, ny, ENEMY_RADIUS):
             return None
         support_at = getattr(self.game_map, "support_at", None)
         if support_at is None:
             return 0.0
-        return support_at(nx, ny, en.get('z', 0.0), allow_platforms=False)
+        return support_at(nx, ny, en.get('z', 0.0), allow_platforms=True)
 
     @staticmethod
     def _set_axis(pos: Position, value: float, axis: int) -> None:
@@ -837,7 +1039,7 @@ class GameWorld:
             pos = self.entities.get_component(eid, Position)
             hp = self.entities.get_component(eid, Health)
             if pos and hp and hp.value > 0:
-                player_positions.append((eid, pos.x, pos.y))
+                player_positions.append((eid, pos.x, pos.y, pos.z))
 
         # O(1) attacker lookup and O(neighbors) alert/separation for the whole
         # tick.  Rebuilt once here; per-tick movement is far smaller than a
@@ -872,7 +1074,9 @@ class GameWorld:
                 other = by_id.get(attacker_id)
                 if (other is not None and other['a'] and other['hp'] > 0
                         and math.hypot(other['x'] - ex, other['y'] - ey) < ENEMY_DETECT_RANGE
-                        and self.has_los_px(ex, ey, other['x'], other['y'])):
+                        and self.has_los_px(ex, ey, other['x'], other['y'],
+                                            en.get('z', 0.0) + EYE_HEIGHT,
+                                            other.get('z', 0.0) + EYE_HEIGHT)):
                     target_enemy = other
                 if target_enemy is not None:
                     en['attack_ticks'] -= 1
@@ -881,16 +1085,18 @@ class GameWorld:
                 en['attack_ticks'] = 0
 
             # --- target selection (nearest player with LOS) ----------------
-            target_eid, tx, ty = None, None, None
+            target_eid, tx, ty, tz = None, None, None, 0.0
             if target_enemy is None:
                 best = ENEMY_DETECT_RANGE
-                for peid, px, py in player_positions:
+                for peid, px, py, pz in player_positions:
                     dst = math.hypot(px - ex, py - ey)
-                    if dst < best and self.has_los_px(ex, ey, px, py):
+                    if dst < best and self.has_los_px(ex, ey, px, py,
+                                                      en.get('z', 0.0) + EYE_HEIGHT,
+                                                      pz + EYE_HEIGHT):
                         best = dst
-                        target_eid, tx, ty = peid, px, py
+                        target_eid, tx, ty, tz = peid, px, py, pz
             else:
-                tx, ty = target_enemy['x'], target_enemy['y']
+                tx, ty, tz = target_enemy['x'], target_enemy['y'], target_enemy.get('z', 0.0)
 
             # --- alert nearby sleeping enemies ----------------------------
             if target_eid is not None or target_enemy is not None:
@@ -954,13 +1160,14 @@ class GameWorld:
             # the chase.
             if tx is not None:
                 en['pa'] = _turn_toward(en['pa'], math.atan2(ty - ey, tx - ex),
-                                        ENEMY_TURN_RATE * TICK_INTERVAL)
+                                        self.enemy_turn_step)
 
             # --- melee attack (if close) -----------------------------------
             db = ENEMY_DB[etype]
             if db.get('melee') and tx is not None:
                 dst = math.hypot(tx - ex, ty - ey)
-                if dst < MELEE_RANGE and self.tick - en['ls'] > ENEMY_MELEE_COOLDOWN * TICK_RATE / 1000:
+                z_ok = abs(en.get('z', 0.0) - tz) <= ACTOR_HEIGHT
+                if dst < MELEE_RANGE and z_ok and self.tick - en['ls'] > self.melee_cooldown_ticks:
                     if target_enemy is not None:
                         _damage_enemy(self, target_enemy, db['dmg'])
                         self._register_enemy_attack(target_enemy, en['id'])
@@ -969,11 +1176,13 @@ class GameWorld:
                     en['ls'] = self.tick
 
             # --- ranged attack (projectile) --------------------------------
-            rdb = RANGED_DB.get(etype)
+            rdb = self.ranged_db.get(etype)
             if rdb and tx is not None:
                 dst = math.hypot(tx - ex, ty - ey)
-                if dst < ENEMY_DETECT_RANGE and self.tick - en['ls'] > rdb['cd'] * TICK_RATE / 1000:
-                    if self.has_los_px(ex, ey, tx, ty):
+                if dst < ENEMY_DETECT_RANGE and self.tick - en['ls'] > rdb['cd_ticks']:
+                    if self.has_los_px(ex, ey, tx, ty,
+                                       en.get('z', 0.0) + EYE_HEIGHT,
+                                       tz + EYE_HEIGHT):
                         self._fire_enemy_proj(en, rdb, tx, ty)
                         en['ls'] = self.tick
 
@@ -995,6 +1204,7 @@ class GameWorld:
             self.bullets.append({
                 'x': en['x'] + math.cos(angle) * 20,
                 'y': en['y'] + math.sin(angle) * 20,
+                'z': en.get('z', 0.0) + EYE_HEIGHT,
                 'vx': math.cos(angle) * spd,
                 'vy': math.sin(angle) * spd,
                 'dmg': rdb['dmg'],
@@ -1010,11 +1220,12 @@ class GameWorld:
     def _update_bullets(self) -> None:
         alive = []
         for b in self.bullets:
+            bz = b.get('z')
             if not b.get('spawn_checked'):
                 b['spawn_checked'] = True
                 if b['dist'] > b.get('max_dist', 1200):
                     continue
-                if self.is_wall_px(b['x'], b['y']):
+                if self.is_wall_px(b['x'], b['y'], bz):
                     continue
                 hit = (self._resolve_player_ball(b) if b.get('from_player')
                        else self._resolve_enemy_ball(b))
@@ -1035,7 +1246,7 @@ class GameWorld:
                 if b['dist'] > b.get('max_dist', 1200):
                     stopped = True
                     break
-                if self.is_wall_px(b['x'], b['y']):
+                if self.is_wall_px(b['x'], b['y'], bz):
                     stopped = True
                     break
                 hit = (self._resolve_player_ball(b) if b.get('from_player')
@@ -1060,10 +1271,13 @@ class GameWorld:
 
     def _resolve_enemy_ball(self, b: dict) -> bool:
         """Enemy projectile -> player or (infighting) another enemy hit."""
+        bz = b.get('z')
         for _pid, eid in self.players.items():
             pos = self.entities.get_component(eid, Position)
             hp = self.entities.get_component(eid, Health)
             if pos and hp and hp.value > 0:
+                if bz is not None and not (pos.z <= bz <= pos.z + ACTOR_HEIGHT):
+                    continue
                 if math.hypot(pos.x - b['x'], pos.y - b['y']) < PLAYER_RADIUS:
                     self.damage_player(eid, b['dmg'])
                     return True
@@ -1071,6 +1285,10 @@ class GameWorld:
         for e in self.enemies:
             if not e['a'] or e['hp'] <= 0 or e['id'] == src:
                 continue
+            if bz is not None:
+                ez = e.get('z', 0.0)
+                if not (ez <= bz <= ez + ACTOR_HEIGHT):
+                    continue
             if math.hypot(e['x'] - b['x'], e['y'] - b['y']) < ENEMY_RADIUS + 4:
                 _damage_enemy(self, e, b['dmg'])
                 self._register_enemy_attack(e, src)
@@ -1080,7 +1298,7 @@ class GameWorld:
     def _register_enemy_attack(self, target: dict, attacker_id: int) -> None:
         """Infighting bookkeeping: retaliate against the attacker, alert the AOE."""
         target['attack_from'] = attacker_id
-        target['attack_ticks'] = INFIGHT_TICKS
+        target['attack_ticks'] = self.infight_ticks
         target['alert'] = True
         cell = float(ENEMY_ALERT_AOE)
         grid = self._enemy_grid(self.enemies, cell)
@@ -1093,9 +1311,14 @@ class GameWorld:
     def _resolve_player_ball(self, b: dict) -> bool:
         """Player projectile -> enemy or (PvP) other player hit."""
         src = b.get('src')
+        bz = b.get('z')
         for e in self.enemies:
             if not e['a'] or e['hp'] <= 0:
                 continue
+            if bz is not None:
+                ez = e.get('z', 0.0)
+                if not (ez <= bz <= ez + ACTOR_HEIGHT):
+                    continue
             if math.hypot(e['x'] - b['x'], e['y'] - b['y']) < ENEMY_RADIUS + 4:
                 _damage_enemy(self, e, b['dmg'], src)
                 self.note_shot_hit(src)
@@ -1106,6 +1329,8 @@ class GameWorld:
             pos = self.entities.get_component(eid, Position)
             hp = self.entities.get_component(eid, Health)
             if pos and hp and hp.value > 0:
+                if bz is not None and not (pos.z <= bz <= pos.z + ACTOR_HEIGHT):
+                    continue
                 if math.hypot(pos.x - b['x'], pos.y - b['y']) < PLAYER_RADIUS:
                     self.damage_player(eid, b['dmg'], source_eid=src)
                     self.note_shot_hit(src)
@@ -1130,7 +1355,7 @@ class GameWorld:
         self._impact_seq = (self._impact_seq + 1) & 0xFFFFFFFF
         self.impacts.append({
             'x': x, 'y': y, 'type': itype,
-            'id': self._impact_seq, 'ttl': IMPACT_TTL,
+            'id': self._impact_seq, 'ttl': self.impact_ttl,
         })
 
     def _update_impacts(self) -> None:
@@ -1154,7 +1379,7 @@ class GameWorld:
             'x': en['x'], 'y': en['y'],
             't': en['t'],
             'col': en['col'],
-            'time': CORPSE_LIFETIME,
+            'time': self.corpse_lifetime,
         })
 
     # ------------------------------------------------------------------
@@ -1279,7 +1504,7 @@ class GameWorld:
         listed per category -- a new entry in ITEM_DB cannot silently bring
         the old always-take behaviour back.
         """
-        spec = ITEM_DB.get(it['t'])
+        spec = item_spec(it['t'], self.tick_rate)
         if spec is None:
             # A type the server does not know (an editor-only entry): data
             # error, not full pockets, so it keeps leaving the floor as it
@@ -1623,7 +1848,7 @@ class GameWorld:
     def get_enemy_states(self) -> list[dict]:
         return [
             {
-                'id': e['id'], 'x': e['x'], 'y': e['y'],
+                'id': e['id'], 'x': e['x'], 'y': e['y'], 'z': e.get('z', 0.0),
                 'angle': e['pa'], 't': e['t'],
                 'hp': e['hp'], 'state': 0 if e['a'] else 1,
                 'd_flash': e.get('d_flash', 0),
@@ -1633,7 +1858,8 @@ class GameWorld:
 
     def get_bullet_states(self) -> list[dict]:
         return [
-            {'x': b['x'], 'y': b['y'], 'col': b['col'], 'dmg': b['dmg'],
+            {'x': b['x'], 'y': b['y'], 'z': b.get('z', 0.0),
+             'col': b['col'], 'dmg': b['dmg'],
              'from_player': b.get('from_player', False)}
             for b in self.bullets
         ]

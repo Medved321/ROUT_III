@@ -33,6 +33,22 @@ LINEDEF_BLOCKING = 0x01
 # LINEDEF_BLOCKING, so this one is bit 1.
 LINE_FLAG_SOLID = 0x02
 
+# Portal linedef flags. They reuse the spare bits of ``flags`` (which travels
+# through .mts/.mt1 unchanged), so neither the map format nor the wire protocol
+# grows a field. Bit 0 is the classic blocking bit and bit 1 is ``solid``.
+# With all three bits clear a portal keeps its original symmetric behaviour.
+PORTAL_FLAG_ONE_WAY = 0x04
+PORTAL_EXIT_FRONT_FLAG = 0x08
+PORTAL_EXIT_BACK_FLAG = 0x10
+PORTAL_EXIT_MASK = PORTAL_EXIT_FRONT_FLAG | PORTAL_EXIT_BACK_FLAG
+
+# Values of ``LineDef.portal_exit_side`` (a signed choice, not flags): 0 = the
+# legacy "keep the approached face", +1 = the destination's front sidedef,
+# -1 = its back sidedef.
+PORTAL_EXIT_AUTO = 0
+PORTAL_EXIT_FRONT = 1
+PORTAL_EXIT_BACK = -1
+
 # Maximum floor-height difference (world units, both directions) that a
 # two-sided linedef lets an actor cross. Beyond it the linedef blocks like a
 # wall. Symmetric: passability is one boolean per linedef.
@@ -48,12 +64,22 @@ MIN_PLATFORM_THICKNESS = 8
 # property of the geometry that the editor must show and the server enforce —
 # not a balance number.
 ACTOR_HEIGHT = 56
+# Eye/shoot origin height above the actor's support surface. Matches
+# engine.constants.CAM_Z so server traces and rendering agree on height.
+EYE_HEIGHT = 41.0
 
 # Linedef special: a door. The number matches ``SPECIAL_NAMES["дверь"]`` in
 # ``shared/text_map.py``. A door is an ordinary two-sided linedef that blocks
 # movement, sight, hitscans and shots only while it is shut; the runtime state
 # lives on the server (see ``server/game_world.py``), never on the map data.
 SPECIAL_DOORS = 2
+
+# Linedef special: a linear portal. Any two linedefs (one- or two-sided) point
+# at each other with ``tag`` = the partner's index. Crossing one moves the actor
+# to the other; looking at one shows the space behind the other (see
+# ``portal_transform``). The number is the reserved ``SPECIAL_NAMES["телепорт"]``
+# code from ``shared/text_map.py``; no new field and no protocol change is involved.
+SPECIAL_PORTAL = 8
 
 # Middle textures that mark a door and its lock. ``door_D`` is unkeyed; the
 # colour letters coincide with the key colours (Doom convention).
@@ -113,6 +139,42 @@ class LineDef:
         else:
             self.flags &= ~LINE_FLAG_SOLID
 
+    @property
+    def portal_one_way(self) -> bool:
+        """True when this endpoint sends actors through but not back."""
+        return bool(self.flags & PORTAL_FLAG_ONE_WAY)
+
+    @portal_one_way.setter
+    def portal_one_way(self, value: bool) -> None:
+        if value:
+            self.flags |= PORTAL_FLAG_ONE_WAY
+        else:
+            self.flags &= ~PORTAL_FLAG_ONE_WAY
+
+    @property
+    def portal_exit_side(self) -> int:
+        """Forced destination side: ``PORTAL_EXIT_AUTO/FRONT/BACK``.
+
+        Raw flags may carry both side bits (imported maps are not rewritten);
+        FRONT wins deterministically in that case.
+        """
+        if self.flags & PORTAL_EXIT_FRONT_FLAG:
+            return PORTAL_EXIT_FRONT
+        if self.flags & PORTAL_EXIT_BACK_FLAG:
+            return PORTAL_EXIT_BACK
+        return PORTAL_EXIT_AUTO
+
+    @portal_exit_side.setter
+    def portal_exit_side(self, value: int) -> None:
+        if value not in (PORTAL_EXIT_AUTO, PORTAL_EXIT_FRONT,
+                         PORTAL_EXIT_BACK):
+            raise ValueError(f"unknown portal exit side: {value!r}")
+        self.flags &= ~PORTAL_EXIT_MASK
+        if value == PORTAL_EXIT_FRONT:
+            self.flags |= PORTAL_EXIT_FRONT_FLAG
+        elif value == PORTAL_EXIT_BACK:
+            self.flags |= PORTAL_EXIT_BACK_FLAG
+
 
 @dataclass(slots=True)
 class SideDef:
@@ -171,11 +233,26 @@ def _orient(ax: float, ay: float, bx: float, by: float,
 
 def _segments_cross(ax: float, ay: float, bx: float, by: float,
                     cx: float, cy: float, dx: float, dy: float) -> bool:
+    return _segment_cross_t(ax, ay, bx, by, cx, cy, dx, dy) is not None
+
+
+def _segment_cross_t(ax: float, ay: float, bx: float, by: float,
+                     cx: float, cy: float, dx: float, dy: float) -> float | None:
+    """Param t on AB where AB crosses CD, or None."""
     o1 = _orient(ax, ay, bx, by, cx, cy)
     o2 = _orient(ax, ay, bx, by, dx, dy)
     o3 = _orient(cx, cy, dx, dy, ax, ay)
     o4 = _orient(cx, cy, dx, dy, bx, by)
-    return o1 != o2 and o3 != o4
+    if o1 == o2 or o3 == o4:
+        return None
+    rpx, rpy = bx - ax, by - ay
+    spx, spy = dx - cx, dy - cy
+    rxs = rpx * spy - rpy * spx
+    if abs(rxs) < 1e-12:
+        return None
+    q_p_x, q_p_y = cx - ax, cy - ay
+    t = (q_p_x * spy - q_p_y * spx) / rxs
+    return t
 
 
 class SectorMap:
@@ -476,6 +553,33 @@ class SectorMap:
                     f"linedef {i}: door lock differs between sides "
                     f"(«{ft}» / «{bt}»)")
 
+        # Linear portals: a symmetric pair of linedefs of ANY sidedness. A
+        # half-link (or a link aimed at a door/wall) would leave the client
+        # rendering a window into nothing and the server teleporting into a
+        # dead end, so the map is rejected instead of degrading silently. The
+        # tag is an array index, hence in-range is checked before dereferencing
+        # it. The special/tag link stays symmetric even for a one-way portal:
+        # ``portal_one_way`` marks the endpoint that remains a SOURCE, so an
+        # asymmetric flag makes A -> B without B -> A. Two-sided portals keep
+        # both sectors connected: the crossing side is preserved (front ->
+        # front, back -> back) unless the author forces a different exit side.
+        # One-way/exit flags are per-line settings, not link state: they may be
+        # configured on ANY line (even unlinked or without a partner sidedef)
+        # and are simply ignored until that line becomes a portal endpoint.
+        for i, ld in enumerate(self.linedefs):
+            if ld.special != SPECIAL_PORTAL:
+                continue
+            j = ld.tag
+            if j == i or not 0 <= j < len(self.linedefs):
+                errs.append(f"linedef {i}: portal tag {j} is not another line")
+                continue
+            other = self.linedefs[j]
+            if other.special != SPECIAL_PORTAL:
+                errs.append(f"linedef {i}: partner {j} is not a portal")
+            if other.tag != i:
+                errs.append(f"linedef {i}: partner {j} points back to "
+                            f"{other.tag}, not to {i}")
+
         # Floating slabs: the topology is free (a plate may share a border,
         # abut a wall from the side, span several sectors or another plate).
         # The one data invariant that matters is that the ``solid`` flag is
@@ -489,7 +593,7 @@ class SectorMap:
                   if 0 <= ld.back < n_sides else -1)
             f_float = 0 <= fs < n_secs and self.sectors[fs].floating
             b_float = 0 <= bs < n_secs and self.sectors[bs].floating
-            if (f_float or b_float) and ld.solid:
+            if (f_float != b_float) and ld.solid:
                 errs.append(
                     f"linedef {i}: solid flag on a floating sector border")
 
@@ -562,18 +666,19 @@ class SectorMap:
         ld = self.linedefs[li]
         n_sides = len(self.sidedefs)
         n_secs = len(self.sectors)
-        # A slab border is not a wall — not even a one-sided one: whether an
-        # actor fits under it or can step onto it is a question about the
-        # actor, answered by ``support_at``, not a property of the line
-        # (design §3).
+        # An ordinary<->floating border is not a wall: whether an actor fits
+        # under/onto a slab is answered by ``support_at``. Floating-floating
+        # borders are normal connections between slabs.
+        f_float = False
+        b_float = False
         if 0 <= ld.front < n_sides:
-            fs = self.sidedefs[ld.front].sector
-            if 0 <= fs < n_secs and self.sectors[fs].floating:
-                return False
+            fs0 = self.sidedefs[ld.front].sector
+            f_float = 0 <= fs0 < n_secs and self.sectors[fs0].floating
         if 0 <= ld.back < n_sides:
-            bs = self.sidedefs[ld.back].sector
-            if 0 <= bs < n_secs and self.sectors[bs].floating:
-                return False
+            bs0 = self.sidedefs[ld.back].sector
+            b_float = 0 <= bs0 < n_secs and self.sectors[bs0].floating
+        if f_float != b_float:
+            return False
         if ld.back < 0:
             return True
         if not (0 <= ld.front < n_sides and 0 <= ld.back < n_sides):
@@ -586,6 +691,212 @@ class SectorMap:
             return True
         return abs(self.sectors[fs].floor_h
                    - self.sectors[bs].floor_h) > STEP_HEIGHT
+
+    # --- linear portals (data side) ---------------------------------------
+    def portal_pairs(self) -> dict[int, int]:
+        """Valid ``{source linedef: destination linedef}`` crossings.
+
+        A half-link (or a link to a line that points somewhere else) is not a
+        portal: ``validate()`` reports it, and the runtime degrades to a plain
+        wall instead of teleporting into an arbitrary place. The stored link is
+        still symmetric, but ``portal_one_way`` marks the endpoint that STAYS
+        a source: when only A carries the flag, B becomes a wall instead of a
+        second crossing. Both endpoints flagged (or neither) keeps the pair
+        bidirectional. Building the table once per scene/crossing keeps the
+        hot render loop a dict lookup.
+        """
+        n = len(self.linedefs)
+        pairs: dict[int, int] = {}
+        for i, ld in enumerate(self.linedefs):
+            if ld.special != SPECIAL_PORTAL:
+                continue
+            j = ld.tag
+            if j == i or not 0 <= j < n:
+                continue
+            other = self.linedefs[j]
+            if other.special != SPECIAL_PORTAL or other.tag != i:
+                continue
+            if not ld.portal_one_way and other.portal_one_way:
+                continue
+            pairs[i] = j
+        return pairs
+
+    @staticmethod
+    def _line_frame(li: int, lds: list, verts: list) -> tuple | None:
+        """``(x, y, tx, ty, nx, ny, length)`` of a portal linedef.
+
+        A TWO-SIDED line's stored ``v1 -> v2`` direction is an authoring
+        detail: two rooms sharing an edge may wind it either way, and a portal
+        must not send a walker into the opposite room just because its partner
+        was drawn from the other end.  Its frame is therefore canonicalised:
+        the tangent is flipped when necessary so it points right, or down for
+        a vertical line, and the origin moves to the other endpoint with it.
+
+        A ONE-SIDED line is different: its single front side IS the room, and
+        its raw winding is what makes the left normal point into that room.
+        Canonicalising it would put the landing outside the room, so the raw
+        frame is kept.  In both cases ``portal_transform`` preserves the SIGN
+        of the normal distance: front stays front for a one-sided wall, and
+        the canonical side stays the same for a two-sided doorway.
+        """
+        if not 0 <= li < len(lds):
+            return None
+        ld = lds[li]
+        if not (0 <= ld.v1 < len(verts) and 0 <= ld.v2 < len(verts)):
+            return None
+        x, y = verts[ld.v1].x, verts[ld.v1].y
+        dx, dy = verts[ld.v2].x - x, verts[ld.v2].y - y
+        length = math.hypot(dx, dy)
+        if length < 1e-9:
+            return None
+        tx, ty = dx / length, dy / length
+        if ld.back < 0:
+            # One-sided: the raw left normal is the front room's direction.
+            return x, y, tx, ty, -ty, tx, length
+        # Two-sided: canonical +x (or +y for vertical) makes the chosen side
+        # independent of the map author's winding.  Flipping the tangent also
+        # moves the origin to the old v2, so ``(dl - u * dl / sl)`` below still
+        # lands inside the line segment.
+        if tx < 0.0 or (abs(tx) <= 1e-12 and ty < 0.0):
+            x, y = verts[ld.v2].x, verts[ld.v2].y
+            tx, ty = -tx, -ty
+        return x, y, tx, ty, -ty, tx, length
+
+    def _line_front_sign(self, li: int,
+                         frame: tuple | None = None) -> int:
+        """Sign of the front sidedef along a frame's normal (+1 / -1).
+
+        A sidedef's front is the LEFT of the stored ``v1 -> v2``; a two-sided
+        line's frame may be flipped to a canonical direction, so the two
+        tangents decide which side of that frame owns ``sidedefs[front]``.
+        One-sided lines keep their raw frame, hence +1.
+        """
+        if frame is None:
+            frame = self._line_frame(li, self.linedefs, self.verts)
+        if frame is None:
+            return 1
+        ld = self.linedefs[li]
+        if not (0 <= ld.v1 < len(self.verts) and 0 <= ld.v2 < len(self.verts)):
+            return 1
+        v1, v2 = self.verts[ld.v1], self.verts[ld.v2]
+        raw_dx, raw_dy = v2.x - v1.x, v2.y - v1.y
+        return -1 if raw_dx * frame[2] + raw_dy * frame[3] < 0.0 else 1
+
+    def _portal_exit_sign(self, src: int, dst: int | None = None,
+                          frame: tuple | None = None) -> int | None:
+        """Exit side chosen on ``src``, expressed in ``dst``'s frame normal.
+
+        ``None`` means "legacy": use the approached face. The CHOICE lives on
+        the source line (the one being crossed); FRONT/BACK refer to the
+        destination line's sidedefs. A sidedef's front is the LEFT of the
+        stored ``v1 -> v2``, while ``_line_frame`` flips a two-sided line's
+        tangent to a canonical direction. Comparing the two tangents tells us
+        whether the destination's front is on the +normal or the -normal side
+        of its frame without probing sectors (a room may be thin or wound
+        either way). A one-sided line keeps its raw frame, so its front is
+        always +normal.
+        """
+        choice = self.linedefs[src].portal_exit_side
+        if choice == PORTAL_EXIT_AUTO:
+            return None
+        if dst is None:
+            dst = src
+        if frame is None:
+            frame = self._line_frame(dst, self.linedefs, self.verts)
+        if frame is None:
+            return None
+        front_sign = self._line_front_sign(dst, frame)
+        return front_sign if choice == PORTAL_EXIT_FRONT else -front_sign
+
+    def portal_transform(self, li: int, x: float, y: float, angle: float,
+                         view: bool = False,
+                         pairs: dict[int, int] | None = None
+                         ) -> tuple[float, float, float] | None:
+        """Map a point/facing through portal ``li`` onto its partner.
+
+        Frames come from ``_line_frame()``: one-sided lines keep their raw
+        frame (their front IS the room), two-sided lines use a canonical frame
+        so the result does not depend on author winding.
+
+        ``view=False`` is the physical crossing: by default the SIGN of the
+        actor's normal distance to the source line is preserved on the
+        destination line. For two-sided portals that means "same side of the
+        doorway", not "same front/back field", which is exactly what an
+        editor-drawn map needs: a walker approaching from the west of one
+        vertical line comes out on the west side of the other even if its
+        ``v1 -> v2`` was reversed. ``view=True`` mirrors that sign: the virtual
+        camera stands on the opposite side of the destination line and looks
+        through it into the room the actor would enter — the image seen in the
+        window.
+
+        The destination line may instead force ``portal_exit_side``: the actor
+        lands on its front/back sidedef regardless of the approached face.
+        When that side differs from the legacy face, the outgoing facing turns
+        by pi as well, so the actor still walks AWAY from the threshold into
+        the room it just entered. A forced side with no sector behind it is a
+        preference the map cannot satisfy, not a wall: the editor lets the
+        author set the chip on any line, and a one-sided portal's back is void.
+        Such a crossing silently keeps the legacy face so the portal stays
+        passable; both the walker and the virtual camera use this same choice.
+
+        The transform is a similarity: the source tangent and normal both
+        reverse onto the destination (``t -> -t', n -> -n'``) and distances
+        scale by ``len(dest) / len(src)``, so doorways of different widths keep
+        the same perspective. Endpoints map A2 -> B1 and A1 -> B2, so a ray
+        through the left half of the source window exits through the right half
+        of the destination line and screen columns keep their handedness — no
+        horizontal mirror.
+        """
+        if pairs is None:
+            pairs = self.portal_pairs()
+        lj = pairs.get(li)
+        if lj is None:
+            return None
+        src = self._line_frame(li, self.linedefs, self.verts)
+        dst = self._line_frame(lj, self.linedefs, self.verts)
+        if src is None or dst is None:
+            return None
+        ax, ay, stx, sty, snx, sny, sl = src
+        bx, by, dtx, dty, dnx, dny, dl = dst
+        rel_x, rel_y = x - ax, y - ay
+        u = rel_x * stx + rel_y * sty
+        d = rel_x * snx + rel_y * sny
+        # The two doorways may have different lengths.  Matching their endpoints
+        # is a SIMILARITY transform: the same scale must apply across the line
+        # as along it, otherwise a ray through the window keeps its angle but
+        # the virtual camera sits at the wrong distance and the picture zooms.
+        scale = dl / sl
+        # Destination origin is its SECOND vertex because the tangent reverses.
+        ex = bx + (dl - u * scale) * dtx
+        ey = by + (dl - u * scale) * dty
+        # Legacy portals preserve the canonical side; a forced exit side is
+        # expressed in the destination frame via its sidedef winding. The
+        # distance magnitude still comes from the source crossing, so a thin
+        # entry stays thin on the other side.
+        exit_sign = self._portal_exit_sign(li, lj, dst)
+        legacy_sign = 1.0 if d >= 0.0 else -1.0
+        if exit_sign is not None:
+            # Probe the PHYSICAL landing, not the mirrored camera. A forced
+            # exit into the void would leave an impassable brick wall in the
+            # editor's favourite layout (both portals one-sided, in one room).
+            forced_x = ex + float(exit_sign) * abs(d) * scale * dnx
+            forced_y = ey + float(exit_sign) * abs(d) * scale * dny
+            if self.find_sector_at(forced_x, forced_y) < 0:
+                exit_sign = None
+        out_sign = float(exit_sign) if exit_sign is not None else legacy_sign
+        pos_sign = -out_sign if view else out_sign
+        out_x = ex + pos_sign * abs(d) * scale * dnx
+        out_y = ey + pos_sign * abs(d) * scale * dny
+        fx, fy = math.cos(angle), math.sin(angle)
+        vt = fx * stx + fy * sty
+        vn = fx * snx + fy * sny
+        ox = -vt * dtx - vn * dnx
+        oy = -vt * dty - vn * dny
+        if exit_sign is not None and exit_sign != legacy_sign:
+            # The author moved the exit to the other face of the doorway:
+            # turning around keeps the walker facing into the destination room.
+            ox, oy = -ox, -oy
+        return out_x, out_y, math.atan2(oy, ox)
 
     # --- doors (data side) -------------------------------------------------
     def door_linedefs(self) -> list[int]:
@@ -781,9 +1092,12 @@ class SectorMap:
 
         A plate nested in a host adds a closed inner loop to the host's
         outline.  That loop is not a real hole: the host's floor has to keep
-        spanning the footprint underneath, so it is dropped.  A hole that is
-        not covered by one plate, or that shares an edge with an ordinary
-        sector (a real room inside a room), is kept.
+        spanning the footprint underneath, so it is dropped.  Several plates
+        that share edges can trace one common inner loop (a slab with smaller
+        slabs let into its border): the union of their footprints covers that
+        loop even though no single plate does.  A hole that is not covered by
+        the plates, or that shares an edge with an ordinary sector (a real
+        room inside a room), is kept.
         """
         if not any(floating):
             return loops
@@ -797,6 +1111,10 @@ class SectorMap:
                 float_loops.setdefault(s, []).append(points[idx])
         if not float_loops:
             return loops
+        plates = [(plate, (
+            min(p[0] for p in plate), min(p[1] for p in plate),
+            max(p[0] for p in plate), max(p[1] for p in plate)))
+            for group in float_loops.values() for plate in group]
 
         keep = [True] * len(loops)
         for s, idxs in by_sector.items():
@@ -829,10 +1147,25 @@ class SectorMap:
                     x1, y1 = pts[k]
                     x2, y2 = pts[(k + 1) % n]
                     samples.append(((x1 + x2) * 0.5, (y1 + y2) * 0.5))
-                covered = any(
-                    all(self._point_in_loops(px, py, fl)
-                        for px, py in samples)
-                    for fl in float_loops.values())
+                # A ring of plates can cover the boundary while leaving a
+                # gap in the middle; probe the interior as well.
+                bx0, by0 = min(p[0] for p in pts), min(p[1] for p in pts)
+                bx1, by1 = max(p[0] for p in pts), max(p[1] for p in pts)
+                for iy in range(1, 6):
+                    py = by0 + (by1 - by0) * iy / 6.0
+                    for ix in range(1, 6):
+                        px = bx0 + (bx1 - bx0) * ix / 6.0
+                        if self._point_in_loops(px, py, [pts]):
+                            samples.append((px, py))
+                covered = True
+                for px, py in samples:
+                    if not any(
+                        box[0] <= px <= box[2] and box[1] <= py <= box[3]
+                        and self._point_in_loops(px, py, [plate])
+                        for plate, box in plates
+                    ):
+                        covered = False
+                        break
                 if covered:
                     keep[li] = False
         return [loop for loop, k in zip(loops, keep) if k]
@@ -941,7 +1274,7 @@ class SectorMap:
         if best is None:
             return None
         above = [c for c in ceilings if c >= best]
-        if not above or min(above) - best < ACTOR_HEIGHT:
+        if above and min(above) - best < ACTOR_HEIGHT:
             return None
         return float(best)
 
@@ -1010,9 +1343,13 @@ class SectorMap:
                             checked.append(li)
         return checked
 
-    def is_wall_px(self, x: float, y: float) -> bool:
-        """True if the point is solid (void or outside all sectors)."""
-        return self.find_sector_at(x, y) < 0
+    def is_wall_px(self, x: float, y: float, z: float | None = None) -> bool:
+        """True if the point is solid (void, outside sectors, or inside slab)."""
+        if self.find_sector_at(x, y) < 0:
+            return True
+        if z is not None and self._point_in_slab(x, y, z):
+            return True
+        return False
 
     def can_move_px(self, x: float, y: float, r: float,
                     extra_blocked: set[int] | None = None) -> bool:
@@ -1157,17 +1494,88 @@ class SectorMap:
                 return True
         return False
 
-    def has_los_px(self, x1: float, y1: float, x2: float, y2: float,
-                   extra_blocked: set[int] | None = None) -> bool:
-        """True if no one-sided linedef crosses the segment.
+    def _has_floating(self) -> bool:
+        return any(getattr(s, "floating", False) for s in self.sectors)
 
-        ``extra_blocked`` adds shut doors to the blocking set.
+    @staticmethod
+    def _seg_z(z1: float, z2: float, t: float) -> float:
+        return z1 + (z2 - z1) * t
+
+    def _slab_interval_at(self, x: float, y: float) -> list[tuple[float, float]]:
+        """Solid vertical intervals of floating slabs containing (x, y)."""
+        out: list[tuple[float, float]] = []
+        for si in self.sectors_at(x, y):
+            s = self.sectors[si]
+            if getattr(s, "floating", False):
+                lo, hi = float(s.ceil_h), float(s.floor_h)
+                if hi > lo:
+                    out.append((lo, hi))
+        return out
+
+    def _point_in_slab(self, x: float, y: float, z: float) -> bool:
+        for lo, hi in self._slab_interval_at(x, y):
+            if lo < z < hi:
+                return True
+        return False
+
+    def _segment_hits_slab(self, x1: float, y1: float, z1: float,
+                           x2: float, y2: float, z2: float) -> bool:
+        """True when 3D segment intersects any floating slab volume."""
+        if not self._has_floating():
+            return False
+        if self._point_in_slab(x1, y1, z1) or self._point_in_slab(x2, y2, z2):
+            return True
+        verts = self.verts
+        n_sides = len(self.sidedefs)
+        n_secs = len(self.sectors)
+        for ld in self.linedefs:
+            if not (0 <= ld.front < n_sides):
+                continue
+            fs = self.sidedefs[ld.front].sector
+            bs = (self.sidedefs[ld.back].sector
+                  if 0 <= ld.back < n_sides else -1)
+            f_float = 0 <= fs < n_secs and getattr(self.sectors[fs], "floating", False)
+            b_float = 0 <= bs < n_secs and getattr(self.sectors[bs], "floating", False)
+            if not f_float and not b_float:
+                continue
+            if not (0 <= ld.v1 < len(verts) and 0 <= ld.v2 < len(verts)):
+                continue
+            ax, ay = verts[ld.v1].x, verts[ld.v1].y
+            bx, by = verts[ld.v2].x, verts[ld.v2].y
+            hit = _segment_cross_t(x1, y1, x2, y2, ax, ay, bx, by)
+            if hit is None:
+                continue
+            t = hit
+            z = self._seg_z(z1, z2, t)
+            for sec_idx, is_float in ((fs, f_float), (bs, b_float)):
+                if not is_float:
+                    continue
+                s = self.sectors[sec_idx]
+                if float(s.ceil_h) < z < float(s.floor_h):
+                    return True
+        # Sample along the segment to catch top/bottom face pierce cases.
+        for i in range(1, 8):
+            t = i / 8.0
+            if self._point_in_slab(x1 + (x2 - x1) * t, y1 + (y2 - y1) * t,
+                                   z1 + (z2 - z1) * t):
+                return True
+        return False
+
+    def has_los_px(self, x1: float, y1: float, x2: float, y2: float,
+                   extra_blocked: set[int] | None = None,
+                   z1: float | None = None, z2: float | None = None) -> bool:
+        """True if no blocking wall/slab volume crosses the segment.
+
+        ``extra_blocked`` adds shut doors to the blocking set. When ``z1`` and
+        ``z2`` are provided, floating slab volumes are treated as 3D blockers.
         """
         if math.hypot(x2 - x1, y2 - y1) < 1.0:
+            if z1 is not None and z2 is not None and self._point_in_slab(x1, y1, (z1 + z2) * 0.5):
+                return False
             return True
         if self._reject is not None:
             reject, n = self._reject
-            if reject:
+            if reject and z1 is None and z2 is None:
                 sa = self.find_sector_at(x1, y1)
                 sb = self.find_sector_at(x2, y2)
                 if sa >= 0 and sb >= 0 and mt1.reject_test(reject, n, sa, sb):
@@ -1192,8 +1600,31 @@ class SectorMap:
             ld = self.linedefs[li]
             ax, ay = verts[ld.v1].x, verts[ld.v1].y
             bx, by = verts[ld.v2].x, verts[ld.v2].y
-            if _segments_cross(x1, y1, x2, y2, ax, ay, bx, by):
-                return False
+            if z1 is not None and z2 is not None:
+                hit = _segment_cross_t(x1, y1, x2, y2, ax, ay, bx, by)
+                if hit is None:
+                    continue
+                if self.line_blocks(li):
+                    return False
+                # floating border: blocks only inside slab z interval
+                z = self._seg_z(z1, z2, hit)
+                n_sides = len(self.sidedefs)
+                n_secs = len(self.sectors)
+                if 0 <= ld.front < n_sides:
+                    fs = self.sidedefs[ld.front].sector
+                    if 0 <= fs < n_secs and getattr(self.sectors[fs], "floating", False):
+                        s = self.sectors[fs]
+                        if float(s.ceil_h) < z < float(s.floor_h):
+                            return False
+                if 0 <= ld.back < n_sides:
+                    bs = self.sidedefs[ld.back].sector
+                    if 0 <= bs < n_secs and getattr(self.sectors[bs], "floating", False):
+                        s = self.sectors[bs]
+                        if float(s.ceil_h) < z < float(s.floor_h):
+                            return False
+            else:
+                if _segments_cross(x1, y1, x2, y2, ax, ay, bx, by):
+                    return False
         if extra_blocked:
             for li in extra_blocked:
                 if not (0 <= li < len(self.linedefs)):
@@ -1201,8 +1632,15 @@ class SectorMap:
                 ld = self.linedefs[li]
                 ax, ay = verts[ld.v1].x, verts[ld.v1].y
                 bx, by = verts[ld.v2].x, verts[ld.v2].y
-                if _segments_cross(x1, y1, x2, y2, ax, ay, bx, by):
-                    return False
+                if z1 is not None and z2 is not None:
+                    hit = _segment_cross_t(x1, y1, x2, y2, ax, ay, bx, by)
+                    if hit is not None:
+                        return False
+                else:
+                    if _segments_cross(x1, y1, x2, y2, ax, ay, bx, by):
+                        return False
+        if z1 is not None and z2 is not None and self._segment_hits_slab(x1, y1, z1, x2, y2, z2):
+            return False
         return True
 
     def spawn_px(self) -> list[tuple[float, float]]:

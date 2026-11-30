@@ -26,9 +26,10 @@ import java.util.Arrays;
  * inside {@code Throwable}, so:
  *
  * <ul>
- *   <li>a failure is written to the journal in {@link DiagLog} (visible at
- *       {@code Android/data/org.rout3.rout3/files/rout3-java.log} over USB, no
- *       permission needed), mirrored to app-private storage and logcat;</li>
+ *   <li>a failure is written to the journal in {@link DiagLog} (visible in the
+ *       Files app at {@code Загрузки/ROUT3/rout3-java.log} and over USB at
+ *       {@code Android/data/org.rout3.rout3/files/rout3-java.log}, no permission
+ *       needed), mirrored to app-private storage and logcat;</li>
  *   <li>the stack trace is shown on screen as selectable white-on-black text, so it
  *       can be read, copied or photographed instead of the window simply
  *       vanishing;</li>
@@ -48,8 +49,6 @@ import java.util.Arrays;
  * shipped as files inside it.
  */
 public class DiagActivity extends org.kivy.android.PythonActivity {
-    /** Set when startup failed: a half-built SDL must not be resumed. */
-    private static boolean sFailed;
     /** The text shown the first time; a re-created activity shows it again. */
     private static String sReport;
 
@@ -57,12 +56,6 @@ public class DiagActivity extends org.kivy.android.PythonActivity {
     protected void onCreate(Bundle state) {
         DiagLog.init(this);
         DiagLog.mark("activity: onCreate");
-
-        if (sFailed) {
-            // A relaunch from Recents must not call the broken super.onCreate again.
-            screen(sReport);
-            return;
-        }
 
         DiagLog.mark("launch: " + apkVersion());
         DiagLog.mark("device: " + Build.MANUFACTURER + " " + Build.MODEL
@@ -101,56 +94,48 @@ public class DiagActivity extends org.kivy.android.PythonActivity {
         DiagLog.mark("startup handed to Python");
     }
 
-    // PythonActivity keeps unpacking and starting Python after super.onCreate, so
-    // these guards only keep a half-built SDL from being started or resumed.
+    // Every lifecycle callback MUST reach the superclass, even when startup has
+    // failed: Activity.performStart()/performResume() raise SuperNotCalledException
+    // otherwise, and that secondary crash hides the report this class exists to
+    // show.  p4a already guards the native calls in onResume/onPause and SDL's
+    // onStart/onStop call Activity's implementation first, so a failed startup
+    // needs no extra guard here.  There is no custom work to protect, hence no
+    // overrides for onStart/onResume/onPause/onStop at all.
+    @Override
+    protected void onDestroy() {
+        DiagLog.mark(sReport == null ? "activity destroyed" : "report closed");
+        super.onDestroy();
+    }
+
+    // Every lifecycle callback MUST call super to avoid SuperNotCalledException:
     @Override
     protected void onStart() {
-        if (sFailed) {
-            return;
-        }
         super.onStart();
     }
 
     @Override
     protected void onResume() {
-        if (sFailed) {
-            return;
-        }
         super.onResume();
     }
 
     @Override
     protected void onPause() {
-        if (sFailed) {
-            return;
-        }
         super.onPause();
     }
 
     @Override
     protected void onStop() {
-        if (sFailed) {
-            return;
-        }
         super.onStop();
-    }
-
-    @Override
-    protected void onDestroy() {
-        DiagLog.mark(sFailed ? "report closed" : "activity destroyed");
-        if (sFailed) {
-            return;
-        }
-        super.onDestroy();
     }
 
     // ── reporting ────────────────────────────────────────────────────
 
     /** Record a startup failure and keep it on screen. */
     private void fail(String where, Throwable failure) {
-        sFailed = true;
         DiagLog.crash(where, failure);
         if (sReport != null) {
+            // A re-created activity has an empty window: draw the old report again.
+            screen(sReport);
             return;
         }
         String detail;
@@ -160,7 +145,8 @@ public class DiagActivity extends org.kivy.android.PythonActivity {
             detail = String.valueOf(failure);
         }
         sReport = "ROUT III не смог запуститься\n\n" + where + "\n\n" + detail
-                + "\nжурнал: " + DiagLog.path();
+                + "\nжурнал: " + DiagLog.publicPath()
+                + "\n(копия: " + DiagLog.path() + ")";
         screen(sReport);
     }
 
@@ -173,7 +159,7 @@ public class DiagActivity extends org.kivy.android.PythonActivity {
     /** The traceback as selectable text: a crash that can be photographed is a bug report. */
     private void screen(String text) {
         if (text == null) {
-            text = "ROUT III не смог запуститься\n\nжурнал: " + DiagLog.path();
+            text = "ROUT III не смог запуститься\n\nжурнал: " + DiagLog.publicPath();
         }
         try {
             TextView view = new TextView(this);

@@ -21,10 +21,15 @@ import pygame  # noqa: E402
 
 from client.sector_editor import SectorEditor, new_room  # noqa: E402
 from shared.sector_map import (  # noqa: E402
-    LineDef, Sector, SectorMap, SideDef, Vertex,
+    PORTAL_EXIT_BACK, PORTAL_EXIT_FRONT, LineDef, Sector, SectorMap, SideDef,
+    Vertex,
 )
 from client.sector_editor_screen import (  # noqa: E402
-    BASE_CHIPS_H, HINT_BLOCK_H, MAPS_DIR, MAP_ROW_H, SectorEditorScreen)
+    BASE_CHIPS_H, CHIP_ROW_H, FIELD_H, HINT_BLOCK_H, MAPS_DIR, MAP_ROW_H,
+    TEX_COLS, TEX_ROW_H, THING_MIN_CHIP_W, SectorEditorScreen)
+from client import map_library  # noqa: E402
+from client.ui_layout import ellipsize  # noqa: E402
+from shared.text_map import WALL_TEXTURE_ORDER  # noqa: E402
 
 
 def _evt(t, **kw):
@@ -106,12 +111,15 @@ def main():
     scr.handle([_evt(pygame.MOUSEWHEEL, y=0, x=0)])
     scr.draw(surface)
 
-    # E→sector screen exposes toggle to the client wrapper
-    assert scr._button("mode") == "tile"
+    # There is no path back to the retired tile editor.
+    assert "mode" not in scr.buttons
+    assert scr._button("mode") is None
     scr.draw(surface)
     _check_heights_and_solid(scr, surface)
     _check_tex_palette(scr, surface)
     _check_panel_layout(surface)
+    _check_thing_palette_scroll()
+    _check_status_and_fps_bands(scr, surface)
     _check_front_side_invariant(scr, surface)
     _check_side_toggle_refusals_reach_the_status_line(scr, surface)
     _check_load_reports_a_repair(scr, surface)
@@ -191,7 +199,7 @@ def _check_map_list(scr, surface) -> None:
     # stub the write out and keep the shared maps/sector1.mts on disk intact.
     real_save = scr._save
     scr._save = lambda: None
-    real = scr._scan_map_files()
+    real = map_library.list_map_names()
     assert real, f"no maps to list in {MAPS_DIR}"
     assert len(real) == len(set(real)), f"a map is listed twice: {real}"
     # synthetic names: the row geometry is all that matters here, and a name
@@ -422,6 +430,41 @@ def _check_heights_and_solid(scr, surface) -> None:
     print("  heights + solid UI OK")
 
 
+def _check_status_and_fps_bands(scr, surface) -> None:
+    """The two on-canvas readouts must not share pixels with the toolbar."""
+    saved = scr.status
+    try:
+        scr.status = "Ошибка загрузки: " + "очень длинное имя карты " * 8
+        scr.draw(surface)
+        status = scr._status_rect()
+        fps = scr._fps_rect()
+        for button in scr.buttons.values():
+            assert not status.colliderect(button), \
+                f"status {status} runs over button {button}"
+            assert not fps.colliderect(button), \
+                f"FPS {fps} runs over button {button}"
+        assert fps.bottom < status.y, f"FPS {fps} must be above status {status}"
+        assert fps.left <= status.left, f"FPS {fps} must start left of {status}"
+        assert surface.get_rect().contains(status)
+        assert surface.get_rect().contains(fps)
+        shown = ellipsize(scr.status, scr.tiny_font, status.width)
+        assert scr.tiny_font.size(shown)[0] <= status.width
+        fps_text = f"FPS: {scr.fps:4.1f}"
+        fps_shown = ellipsize(fps_text, scr.tiny_font, fps.width)
+        assert scr.tiny_font.size(fps_shown)[0] <= fps.width
+    finally:
+        scr.status = saved
+
+
+def _assert_text_blocks_disjoint(blocks: dict[str, pygame.Rect], label: str) -> None:
+    """Every named text line owns its own pixels."""
+    names = list(blocks)
+    for i, an in enumerate(names):
+        for bn in names[i + 1:]:
+            assert not blocks[an].colliderect(blocks[bn]), \
+                f"{label}: {an} {blocks[an]} overlaps {bn} {blocks[bn]}"
+
+
 def _check_panel_layout(surface) -> None:
     """The side panel must fit its contents at any reasonable window size.
 
@@ -452,6 +495,86 @@ def _check_panel_layout(surface) -> None:
         assert scr.panel.contains(pygame.Rect(scr.panel.x, scr._hint_y,
                                               scr.panel.width, HINT_BLOCK_H)), \
             f"{w}x{h}: hints at {scr._hint_y} fall outside {scr.panel}"
+        # Every two-sided line now has 11 chips: the two per-line portal
+        # settings appear even when the wall is unlinked or outside a portal.
+        # They used to run into the description at prop_rect.y + 118.
+        assert len(scr._prop_chips) == 11, \
+            f"{w}x{h}: expected 11 chips, got {sorted(scr._prop_chips)}"
+        assert {"oneway", "exit"} <= set(scr._prop_chips)
+        assert "unlink" not in scr._prop_chips
+        assert all(r.height == FIELD_H for r in scr._prop_chips.values())
+        # A prepared ordinary line gets a label and front/back arrows on the
+        # canvas even before a partner is linked.
+        assert ed.set_portal_exit_side(ids[1], PORTAL_EXIT_BACK)
+        assert scr._portal_label(ids[1]) == f"{ids[1]} вых:зад"
+        assert scr._portal_side_dirs(ids[1]) is not None
+        scr._set_sel(line=ids[1])
+        scr.draw(surf)
+        scr._panel_down(scr._prop_chips["oneway"].center)
+        assert ed.lines[ids[1]].portal_one_way
+        ed.set_portal_one_way(ids[1], False)
+        ed.set_portal_exit_side(ids[1], 0)
+        # A linked line adds the unlink chip; the panel height follows the
+        # worst case, not this unlinked default.
+        assert ed.link_portal(ids[0], ids[2]) == []
+        scr._set_sel(line=ids[0])
+        scr.draw(surf)
+        keys = set(scr._prop_chips)
+        assert {"oneway", "exit", "unlink"} <= keys, sorted(keys)
+        assert len(keys) == 12, sorted(keys)
+        assert all(scr._prop_rect.contains(r)
+                   for r in scr._prop_chips.values()), w
+        # The same parameters are drawn on the canvas next to each portal line.
+        assert scr._portal_label(ids[0]) == f"{ids[0]}<->{ids[2]}"
+        assert scr._portal_label(ids[2]) == f"{ids[2]}<->{ids[0]}"
+        ed.set_portal_one_way(ids[0], True)
+        assert scr._portal_label(ids[0]) == f"{ids[0]}>{ids[2]}"
+        assert scr._portal_label(ids[2]) == f"{ids[2]}<-{ids[0]}"
+        ed.set_portal_exit_side(ids[0], PORTAL_EXIT_FRONT)
+        assert scr._portal_label(ids[0]) == f"{ids[0]}>{ids[2]} вых:перед"
+        assert scr._portal_label(ids[2]) == f"{ids[2]}<-{ids[0]}"
+        # The front/back arrows follow the engine frame, not a guessed winding.
+        front, back = scr._portal_side_dirs(ids[0])
+        frame = ed.sm._line_frame(ids[0], ed.lines, ed.verts)
+        sign = ed.sm._line_front_sign(ids[0], frame)
+        assert front == (frame[4] * sign, frame[5] * sign)
+        assert back == (-front[0], -front[1])
+        tex_rows = -(-len(WALL_TEXTURE_ORDER) // TEX_COLS)
+        assert scr._tex_block_h == 52 + tex_rows * TEX_ROW_H
+        assert max(r.bottom for r in scr._tex_rects.values()) \
+            <= scr._context_y + scr._tex_block_h
+        chip_rects = list(scr._prop_chips.values())
+        field_rects = list(scr._height_fields.values())
+        blocks = dict(scr._prop_text_rects)
+        assert "header" in blocks
+        for rect in chip_rects + field_rects + list(blocks.values()):
+            assert scr._prop_rect.contains(rect), \
+                f"{w}x{h}: {rect} escapes the property panel {scr._prop_rect}"
+        _assert_text_blocks_disjoint(blocks, f"{w}x{h}: props")
+        for name, text_rect in blocks.items():
+            for control in chip_rects + field_rects:
+                assert not text_rect.colliderect(control), \
+                    f"{w}x{h}: {name} {text_rect} covers {control}"
+        # Sector fields + an in-progress contour stack four service lines.
+        scr._set_sel(sector=0)
+        scr.tool = "sector"
+        scr.contour = list(ids)
+        scr.draw(surf)
+        sector_blocks = dict(scr._prop_text_rects)
+        assert {"header", "field_hint", "extra", "contour"} <= set(sector_blocks), \
+            f"{w}x{h}: missing property lines {sorted(sector_blocks)}"
+        for rect in list(scr._height_fields.values()) + list(sector_blocks.values()):
+            assert scr._prop_rect.contains(rect), \
+                f"{w}x{h}: {rect} escapes the property panel {scr._prop_rect}"
+        _assert_text_blocks_disjoint(sector_blocks, f"{w}x{h}: sector props")
+        for name, text_rect in sector_blocks.items():
+            for control in list(scr._prop_chips.values()) + list(scr._height_fields.values()):
+                assert not text_rect.colliderect(control), \
+                    f"{w}x{h}: {name} {text_rect} covers {control}"
+        scr.contour = []
+        assert scr.panel.contains(scr._hint_rects["undo"]), \
+            f"{w}x{h}: {scr._hint_rects['undo']} escapes the panel"
+        _assert_text_blocks_disjoint(scr._hint_rects, f"{w}x{h}: hints")
         # the thing palette still selects a type by click
         name, rect, _ch = scr._palette_items[0][0]
         scr._set_sel()
@@ -466,6 +589,71 @@ def _check_panel_layout(surface) -> None:
         assert scr._tex_side_idx() == ed.lines[spare].front
         assert scr._tex_visible_keys() == ("mid",)
     print("  panel layout fits OK")
+
+
+def _check_thing_palette_scroll() -> None:
+    """The Вещь palette is paged, readable, and its header is not a chip."""
+    for w, h in ((640, 480), (1000, 700)):
+        scr = SectorEditorScreen(w, h)
+        surf = pygame.Surface((w, h))
+        scr.draw(surf)
+        total = len(scr._palette_entries)
+        assert total > scr._palette_page, \
+            f"{w}x{h}: fixture must need scrolling ({total} vs {scr._palette_page})"
+
+        label, counter, counter_text = scr._palette_header_bands()
+        chips = [r for items in scr._palette_items for _n, r, _c in items]
+        assert not label.colliderect(counter), f"{w}x{h}: header bands overlap"
+        for rect in chips:
+            assert scr.panel.contains(rect), \
+                f"{w}x{h}: chip {rect} escapes the panel"
+            assert not label.colliderect(rect) and not counter.colliderect(rect), \
+                f"{w}x{h}: header text sits on a chip at {rect}"
+            assert rect.width >= THING_MIN_CHIP_W, \
+                f"{w}x{h}: chip squeezed to {rect.width}px"
+        for i, a in enumerate(chips):
+            for b in chips[i + 1:]:
+                assert not a.colliderect(b), f"{w}x{h}: chips {a}/{b} overlap"
+        assert scr.tiny_font.size(counter_text)[0] <= counter.width
+        for _name, rect, ch in (e for items in scr._palette_items for e in items):
+            shown = ellipsize(f"{ch} {_name}", scr.tiny_font, rect.width - 4)
+            assert scr.tiny_font.size(shown)[0] <= rect.width - 4, \
+                f"{w}x{h}: label {shown!r} runs over its chip"
+
+        # A wheel over the palette pages the list; the canvas keeps its zoom.
+        zoom = scr.zoom
+        pos = scr._palette_area.center
+        scr.handle([_evt(pygame.MOUSEWHEEL, y=-1, pos=pos)])
+        assert scr._palette_offset > 0, f"{w}x{h}: wheel did not scroll"
+        assert scr.zoom == zoom, f"{w}x{h}: palette wheel zoomed the canvas"
+        scr.draw(surf)
+        _label2, counter2, text2 = scr._palette_header_bands()
+        assert text2 != counter_text and not counter2.colliderect(label), \
+            f"{w}x{h}: page counter did not follow the scroll"
+
+        offset = scr._palette_offset
+        scr.handle([_evt(pygame.MOUSEWHEEL, y=1, pos=scr.canvas.center)])
+        assert scr.zoom != zoom, f"{w}x{h}: canvas wheel stopped zooming"
+        assert scr._palette_offset == offset, \
+            f"{w}x{h}: canvas wheel scrolled the palette"
+
+        for _ in range(20):
+            scr.handle([_evt(pygame.MOUSEWHEEL, y=-3, pos=pos)])
+        assert scr._palette_offset == scr._max_palette_offset(), \
+            f"{w}x{h}: scrolling did not stop at the last page"
+        names = [n for items in scr._palette_items for n, _r, _c in items]
+        assert scr._palette_entries[-1][0] in names, \
+            f"{w}x{h}: last thing cannot be reached"
+        name, rect, _ch = scr._palette_items[0][0]
+        scr.thing_type = "imp"
+        scr.handle([_evt(pygame.MOUSEBUTTONDOWN, pos=rect.center, button=1)])
+        assert scr.thing_type == name, f"{w}x{h}: a scrolled chip is not clickable"
+
+        for _ in range(20):
+            scr.handle([_evt(pygame.MOUSEWHEEL, y=3, pos=pos)])
+        assert scr._palette_offset == 0, f"{w}x{h}: scrolling did not return to page 0"
+        scr.draw(surf)
+    print("  thing palette scroll OK")
 
 
 def _check_tex_palette(scr, surface) -> None:
