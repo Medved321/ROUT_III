@@ -104,6 +104,10 @@ INPUT_FLAG_DASH = 0x01
 # idempotent over the door's hold window, so the 25 Hz input channel is enough
 # and the server reacts to its rising edge (design D4).
 INPUT_FLAG_USE = 0x02
+# Jump request.  The client latches a press edge and sends it once per press;
+# the server consumes it on a tick and only starts a jump when the actor is
+# grounded and off cooldown.  Holding the key never bunny-hops.
+INPUT_FLAG_JUMP = 0x04
 
 
 @dataclass

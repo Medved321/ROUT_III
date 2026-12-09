@@ -10,6 +10,7 @@ from shared.combat import (  # noqa: F401  (re-exports for legacy imports)
     fps60_per_tick, ms_to_ticks, tick_interval, ticks_for_seconds,
     validate_tick_rate, wpn_cooldown_ticks,
 )
+from shared.components import DEFAULT_GRAVITY_PX_PER_SEC2
 
 TILE = 64.0
 # Legacy names stay as the DEFAULT values for imports that do not need runtime
@@ -55,6 +56,32 @@ def dash_cooldown_ticks(tick_rate: int = DEFAULT_TICK_RATE) -> int:
 def max_move_step_px(tick_rate: int = DEFAULT_TICK_RATE) -> float:
     # MOVE_SPEED_PX is px per SECOND (3 tiles/s * 64), not px/frame@60.
     return MOVE_SPEED_PX * tick_interval(tick_rate)
+
+
+# --- vertical physics (jump + gravity) -------------------------------------
+# Declared in real time, like the dash: a jump must trace the same arc at any
+# party tick rate, so the world converts these with its own tick interval
+# instead of using a px-per-tick number that would silently stretch with --fps.
+# At 20 Hz the vertical step is 15 px/tick up against 35 px/tick of gravity
+# (semi-implicit Euler, so the discrete arc is ~15 % shorter than v^2/2g): the
+# apex is ~57 px after ~9 ticks and the whole hop lasts ~18 ticks (~0.9 s).  That
+# clears a 48-unit platform with margin while staying inside the ACTOR_HEIGHT
+# envelope of an ordinary room (128 units of ceiling).
+JUMP_SPEED_PX_PER_SEC = 300.0
+# One owner for the number: ``Gravity`` defaults to the same constant.  A second
+# copy here would let a bare ``Gravity()`` override this one without a word.
+GRAVITY_PX_PER_SEC2 = DEFAULT_GRAVITY_PX_PER_SEC2
+# Landing recovery: the countdown runs only while grounded (a hop lasts ~0.9 s,
+# so a takeoff timer shorter than that would be dead state).  It keeps a request
+# that arrives on the landing tick from firing instantly, and is short enough not
+# to feel like input lag.
+JUMP_COOLDOWN_SECONDS = 0.30
+
+
+def jump_cooldown_ticks(tick_rate: int = DEFAULT_TICK_RATE) -> int:
+    return max(1, ticks_for_seconds(JUMP_COOLDOWN_SECONDS, tick_rate))
+
+
 SPEED_FACTOR = PLAYER_RADIUS * 0.01  # reserve, unused for now
 START_PISTOL_AMMO = 50
 START_SHELLS = 15

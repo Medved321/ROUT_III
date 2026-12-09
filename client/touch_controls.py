@@ -39,7 +39,7 @@ import pygame
 from engine import viewport
 
 #: Widget names, in the order the overlay draws them.
-WIDGETS = ("move", "look", "fire", "dash", "use", "wprev", "wnext")
+WIDGETS = ("move", "look", "fire", "dash", "jump", "use", "wprev", "wnext")
 
 # Authored geometry, in interface units (``viewport.ui_px``): the overlay keeps
 # the same share of the screen at 640x480 and at 2400x1080, like the HUD.
@@ -128,7 +128,8 @@ class TouchLayout:
         rects = {
             "fire": pygame.Rect(fire_x, fire_y, side, side),
             "dash": pygame.Rect(fire_x - gap - side, fire_y, side, side),
-            "use": pygame.Rect(fire_x, fire_y - gap - side, side, side),
+            "jump": pygame.Rect(fire_x, fire_y - gap - side, side, side),
+            "use": pygame.Rect(fire_x - gap - side, fire_y - gap - side, side, side),
             # Weapon cycling is a rare action, so the pair sits in the middle
             # bottom where either thumb can reach it without leaving its stick.
             "wprev": pygame.Rect(width // 2 - gap - small,
@@ -184,10 +185,12 @@ class TouchControls:
         self.move_x = 0
         self.move_y = 0
         self.look_x = 0.0
-        # Held / edge state for the four buttons.
+        self.look_y = 0.0
+        # Held / edge state for the action buttons.
         self.fire = False
         self.fire_pressed = False
         self.dash_pressed = False
+        self.jump_pressed = False
         self.use_pressed = False
         self.weapon_step = 0
         # finger id -> widget it holds; one finger owns one widget at a time.
@@ -229,6 +232,7 @@ class TouchControls:
             self._fingers.clear()
             self.move_x = self.move_y = 0
             self.look_x = 0.0
+            self.look_y = 0.0
             self.fire = self.fire_pressed = False
             self.dash_pressed = self.use_pressed = False
         return self.layout
@@ -238,6 +242,7 @@ class TouchControls:
         """Drop the one-shot edges; held state survives."""
         self.fire_pressed = False
         self.dash_pressed = False
+        self.jump_pressed = False
         self.use_pressed = False
         self.weapon_step = 0
 
@@ -247,9 +252,11 @@ class TouchControls:
         self._pos.clear()
         self.move_x = self.move_y = 0
         self.look_x = 0.0
+        self.look_y = 0.0
         self.fire = False
         self.fire_pressed = False
         self.dash_pressed = False
+        self.jump_pressed = False
         self.use_pressed = False
         self.weapon_step = 0
 
@@ -276,6 +283,8 @@ class TouchControls:
             self.fire_pressed = True
         elif widget == "dash":
             self.dash_pressed = True
+        elif widget == "jump":
+            self.jump_pressed = True
         elif widget == "use":
             self.use_pressed = True
         elif widget == "wprev":
@@ -324,9 +333,13 @@ class TouchControls:
         pos = self._pos.get("look")
         if pos is None:
             self.look_x = 0.0
+            self.look_y = 0.0
         else:
-            cx, _cy = layout.stick_center("look")
+            cx, cy = layout.stick_center("look")
             self.look_x = _clamp((pos[0] - cx) / radius, -1.0, 1.0)
+            # Up on the right stick looks up: screen y grows downwards, so the
+            # sign is flipped once here and the client only scales it.
+            self.look_y = _clamp(-(pos[1] - cy) / radius, -1.0, 1.0)
 
     # ── drawing ─────────────────────────────────────────────────────
     def draw(self, surface: pygame.Surface) -> None:
@@ -439,9 +452,10 @@ class TouchControls:
 #: Button captions. Single short words: the caption is drawn inside the box that
 #: is also the hit area, so it must fit at the smallest slider position.
 _BUTTON_LABELS = {
-    "fire": "ОГОНЬ",
-    "dash": "ДЭШ",
-    "use": "ИСП",
+    "fire": "Огонь",
+    "dash": "Дэш",
+    "jump": "Прыжок",
+    "use": "Исп.",
     "wprev": "\u2039",
     "wnext": "\u203a",
 }

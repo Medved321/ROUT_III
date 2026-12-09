@@ -347,6 +347,7 @@ def test_client_pulse_is_one_shot():
             self.input_handler = FakeHandler()
             self.local_angle = 0.0
             self._dash_pending = False
+            self._jump_pending = False
             self._prev_use = False
             self._use_hint_until = 0.0
             from client.client import GameClient

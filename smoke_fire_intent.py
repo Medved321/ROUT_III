@@ -79,6 +79,7 @@ class _StubInput:
         self.shoot = False
         self.shoot_pressed = False
         self.dash_pressed = False
+        self.jump_pressed = False
         self.weapon_id = PISTOL
         self.updates = 0
         self._queued: list[tuple[bool, bool]] = []
@@ -92,6 +93,7 @@ class _StubInput:
         self.shoot = False
         self.shoot_pressed = False
         self.dash_pressed = False
+        self.jump_pressed = False
         shoot, pressed = self._queued.pop(0) if self._queued else (False, False)
         self.shoot = self.shoot or shoot
         self.shoot_pressed = self.shoot_pressed or pressed

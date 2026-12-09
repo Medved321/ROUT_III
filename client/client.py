@@ -14,7 +14,7 @@ from shared.sector_map import MAP_FORMAT_SECTOR, SectorMap
 from shared.combat import (
     wpn_cooldown_ticks, FPS_60, TAU, fps60_per_tick, normalize_angle,
     tick_interval, FIRE_REASON_CODES, USE_REASON_LOCKED)
-from shared.protocol import INPUT_FLAG_DASH, INPUT_FLAG_USE
+from shared.protocol import INPUT_FLAG_DASH, INPUT_FLAG_JUMP, INPUT_FLAG_USE
 from client.raycaster import SCREEN_WIDTH, SCREEN_HEIGHT
 from client.renderer import Renderer
 from client.bridge import RenderBridge
@@ -213,8 +213,9 @@ class GameClient:
         # weapon animation is driven from these, not from the key press.
         self._server_fire_seq: int = 0
         self._server_fire_ready: int = 0
-        # Dash intent is a one-shot pulse waiting for the next input packet.
+        # Dash/jump intents are one-shot pulses waiting for the next input packet.
         self._dash_pending: bool = False
+        self._jump_pending: bool = False
         self._server_angle: float | None = None
         self._seen_first_state: bool = False
         # Frozen world frame shown under the pause menu (None while playing).
@@ -822,6 +823,10 @@ class GameClient:
         # over duration and cooldown and ignores duplicates anyway.
         flags = INPUT_FLAG_DASH if self._dash_pending else 0
         self._dash_pending = False
+        # Jump is a one-shot press edge too (no bunny-hop on hold).
+        if self._jump_pending:
+            flags |= INPUT_FLAG_JUMP
+        self._jump_pending = False
         # "Use" rides along while E is held; the server collapses it to one
         # attempt per rising edge, so no latching is needed on the client.
         if self.input_handler.use:
@@ -914,6 +919,7 @@ class GameClient:
         self._paused = False
         self._pause_bg = None
         self._dash_pending = False
+        self._jump_pending = False
         self.input_handler.reset_touch()
         self._menu_touch.clear()
         self.input_handler.lock_mouse()
@@ -963,6 +969,7 @@ class GameClient:
     def _exit_end(self) -> None:
         self._end_bg = None
         self._dash_pending = False
+        self._jump_pending = False
         self.input_handler.reset_touch()
         self._menu_touch.clear()
         self.input_handler.lock_mouse()
@@ -1174,6 +1181,7 @@ class GameClient:
         # arrive, so they must not be carried into the next one.
         self._fire_pending.clear()
         self._dash_pending = False
+        self._jump_pending = False
         self.input_handler.reset_touch()
         self._menu_touch.clear()
         self.input_handler.unlock_mouse()
@@ -1332,10 +1340,13 @@ class GameClient:
 
     def _process_input(self) -> None:
         self.input_handler.update()
-        # Frame-level latch for dash edge: survives until next 25 Hz snapshot
+        # Frame-level latch for dash/jump edges: survives until next 25 Hz snapshot
         if self.input_handler.dash_pressed:
             self.input_handler.dash_pressed = False
             self._dash_pending = True
+        if self.input_handler.jump_pressed:
+            self.input_handler.jump_pressed = False
+            self._jump_pending = True
 
         now = time.monotonic()
         rate = self.network.tick_rate

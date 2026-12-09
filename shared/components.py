@@ -22,6 +22,7 @@ class Position(Component):
 class Velocity(Component):
     dx: float = 0.0
     dy: float = 0.0
+    dz: float = 0.0  # Vertical velocity for jumping (3D physics)
 
 
 @dataclass
@@ -140,6 +141,60 @@ class Corpse(Component):
 @dataclass
 class Collider(Component):
     radius: float = 0.3
+
+
+# Default downward acceleration for a ``Gravity`` component, in px/s^2.  It
+# lives next to the component because the component's default must not be a
+# second, silently different number from the world's fallback: a stale 640 here
+# against 700 in ``server/game_data.py`` made a bare ``Gravity()`` override the
+# constant, so the jump arc depended on which value happened to be read.
+DEFAULT_GRAVITY_PX_PER_SEC2 = 700.0
+
+
+@dataclass
+class Gravity(Component):
+    """Downward acceleration for an airborne actor.
+
+    ``strength`` is in px per second squared, so the arc a jump traces is the
+    same at any tick rate: the world integrates ``strength * dt * dt`` where
+    ``dt`` is its own tick interval.  Gravity only acts while the actor is
+    airborne -- a grounded actor is held on its support, and walking off a
+    ledge is still a blocked step, not a fall (see ``GameWorld._update_vertical``).
+    The server is the only writer.
+    """
+    enabled: bool = True
+    strength: float = DEFAULT_GRAVITY_PX_PER_SEC2
+
+
+@dataclass
+class CollisionData(Component):
+    """Vertical contact state for an actor.
+
+    ``grounded`` is the flag the movement pass reads to decide whether the
+    support constraint applies (walking) or only walls do (airborne).
+    ``ground_z`` is the surface the actor last stood on; it is what the camera
+    and the HUD height come from while the actor is back on the floor.
+    """
+    grounded: bool = True        # standing on a support surface
+    ground_z: float = 0.0        # height of that surface
+    collision_normal: tuple[float, float, float] = field(
+        default_factory=lambda: (0.0, 1.0, 0.0)
+    )  # last resolved contact normal (reserved; walls are handled in plan view)
+
+
+@dataclass
+class JumpState(Component):
+    """Jump latch and cooldown for a player.
+
+    ``jump_request`` is a one-shot: the network layer sets it when a PLAYER_INPUT
+    packet carries ``INPUT_FLAG_JUMP`` (the client already sends a latched press
+    edge), and the tick consumes it whether or not the jump was allowed.  A
+    request that arrives mid-air is therefore discarded, not buffered until
+    landing -- holding the key never bunny-hops.
+    """
+    can_jump: bool = True        # grounded and off cooldown
+    jump_cooldown_ticks: int = 0  # ticks remaining before the next jump
+    jump_request: bool = False    # one-shot press waiting for the next tick
 
 
 @dataclass

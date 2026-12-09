@@ -18,7 +18,7 @@ from shared.combat import (
     DEFAULT_TICK_RATE, fire_reason_code, normalize_angle,
     tick_interval, validate_tick_rate,
 )
-from shared.protocol import INPUT_FLAG_DASH, INPUT_FLAG_USE
+from shared.protocol import INPUT_FLAG_DASH, INPUT_FLAG_JUMP, INPUT_FLAG_USE
 from server.game_world import GameWorld
 from server.game_data import (
     MOVE_SPEED_PX, TICK_DRAIN_MAX,
@@ -512,6 +512,10 @@ class GameServer:
         # while the key is down, and only the transition triggers one attempt
         # (design D4).  It is independent of movement and the fire button.
         world.apply_use_input(entity_id, bool(flags & INPUT_FLAG_USE))
+
+        # Jump is a one-shot request: the client latches a press edge and the
+        # world consumes it on the tick (grounded + off cooldown required).
+        world.apply_jump_input(entity_id, bool(flags & INPUT_FLAG_JUMP))
 
         # weapon switch
         apply_weapon_switch(world, entity_id, weapon_id)

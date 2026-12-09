@@ -36,6 +36,7 @@ from shared.sector_map import LINE_FLAG_SOLID as _LINE_FLAG_SOLID
 from engine.constants import TILE, TEX_W, CAM_Z
 from engine import constants as const
 from engine import game_state as gs
+from engine.viewport import pitch_shift
 from engine.wallcache import DEFAULT_CACHE, bucket_for_dist
 
 try:
@@ -479,7 +480,10 @@ def _np_fill_fb(spans, scene, px, py, pa, eye, view, focal,
     view_arr = _fb_ensure().np_view()
     if view_arr is None:
         return
-    maps = np_flats.get_maps(iw_f, ih_f, focal)
+    # The row-depth map is built around the pitched horizon; ``focal`` is in
+    # framebuffer rows, so the shear is ``tan(pitch) * focal`` of those.
+    maps = np_flats.get_maps(iw_f, ih_f, focal,
+                             hc=ih_f / 2.0 + math.tan(gs.pitch) * focal)
 
     for is_floor in (True, False):
         groups: dict[int, list] = {}
@@ -1155,7 +1159,11 @@ def bsp_clipped_frame(vh=None, vy=None, view_buf=None, *, frame=None,
     if eye is None:
         eye = _current_eye(scene, px, py)
     F = FOCAL * ih / vh
-    hc = ih / 2.0
+    # Camera pitch is a y-shear: every projection in this pass is relative to
+    # the horizon row, so looking up/down is one translation of ``hc``.  Walls,
+    # flats, slabs and portals read this one value (``project_object`` uses the
+    # window-pixel twin from ``viewport.pitch_shift``).
+    hc = ih / 2.0 + math.tan(gs.pitch) * F
     view = max(1, gs.view_dist)
     bsp = scene.ensure_bsp()
     clip_top = [0.0] * iw
@@ -1303,7 +1311,8 @@ def project_object(wx: float, wy: float, world_h: float,
     if floor_z is None:
         floor_z = scene.floor_at(wx, wy) if scene is not None else 0.0
     sh = world_h * FOCAL / perp
-    ground_y = vy + vh / 2 + (eye - floor_z) * FOCAL / perp
+    ground_y = (vy + vh / 2 + pitch_shift()
+                + (eye - floor_z) * FOCAL / perp)
     sx = int((0.5 * (ang / (const.FOV / 2)) + 0.5) * const.W)
     return sx, sh, ground_y, perp
 

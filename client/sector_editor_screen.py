@@ -23,7 +23,8 @@ from client.ui_layout import clip_tail, ellipsize, fit_width, layout_row
 from shared import text_map
 from shared.sector_map import (
     KEY_LOCK_BY_ITEM, PORTAL_EXIT_AUTO, PORTAL_EXIT_BACK, PORTAL_EXIT_FRONT,
-    SectorMap,
+    SCRIPT_DELETE, SCRIPT_SPAWN, SCRIPT_SPAWN_TYPES, SCRIPT_TARGET_LINE,
+    SCRIPT_TARGET_SECTOR, MapScript, SectorMap,
 )
 from shared.text_map import WALL_TEXTURE_ORDER
 
@@ -95,6 +96,41 @@ TOOLBAR_PAD = 8
 TOOLBAR_GAP = 6
 TOOLBAR_MARGIN = 8
 
+# Scenario dialog. Its size is derived from the canvas and the status band, so
+# a 640x480 window gets the same relative box as 4K; the toolbar (below the
+# canvas) and the status line are never covered.
+SCRIPT_DIALOG_MAX_W = 440
+SCRIPT_DIALOG_MIN_W = 300
+SCRIPT_DIALOG_MAX_H = 320
+SCRIPT_DIALOG_MIN_H = 210
+SCRIPT_DIALOG_PAD = 6
+SCRIPT_DIALOG_ROW_GAP = 3
+SCRIPT_DIALOG_TITLE_H = 20
+SCRIPT_DIALOG_LIST_MIN = 2
+SCRIPT_DIALOG_LIST_MAX = 6
+SCRIPT_DIALOG_BUTTON_H = 22
+
+SCRIPT_BUTTON_LABELS = {
+    "sc_add_cond": "+ условие",
+    "sc_line": "Линия",
+    "sc_sector": "Сектор",
+    "sc_add_spawn": "+ заспавнить",
+    "sc_add_delete": "+ удалить",
+    "sc_type_prev": "< тип",
+    "sc_type_next": "тип >",
+    "sc_pick": "Цель",
+    "sc_point": "Точка",
+    "sc_del": "Удалить",
+    "sc_close": "Закрыть",
+}
+SCRIPT_BUTTON_ROWS = (
+    ("sc_add_cond", "sc_line", "sc_sector"),
+    ("sc_add_spawn", "sc_add_delete"),
+    ("sc_type_prev", "sc_type_next"),
+    ("sc_pick", "sc_point", "sc_del", "sc_close"),
+)
+SCRIPT_PICK_MODES = {"sc_pick": "target", "sc_point": "point"}
+
 
 class SectorEditorScreen:
     def __init__(self, width: int, height: int):
@@ -152,6 +188,17 @@ class SectorEditorScreen:
         self._flat_chips: dict[str, pygame.Rect] = {}
         self._last_mouse_canvas: tuple[float, float] | None = (500.0, 350.0)
 
+        # Scenario window: a pure drawing/picking overlay. The draft is a local
+        # MapScript; only a complete one is handed to SectorEditor.add_script().
+        self._script_open = False
+        self._script_draft: MapScript | None = None
+        self._script_pick: str | None = None     # "target" | "point" | None
+        self._script_sel: int | None = None
+        self._script_type_i = 0
+        self._script_point_ready = False
+        self._script_types = self._spawn_type_list()
+        self._script_ghost_cache: dict[tuple, pygame.Surface] = {}
+
         self.zoom = 0.35
         self.cam = (800.0, 800.0)
 
@@ -179,10 +226,14 @@ class SectorEditorScreen:
         self._build_panel()
 
     def _button_labels(self) -> dict[str, str]:
-        return {"snap": "Сетка вкл" if self.editor.snap_on else "Сетка вык",
-                "undo": "Отмена", "redo": "Повтор", "save": "Сохранить",
-                "load": "Загрузить", "play": "Играть", "back": "Назад",
-                "save_mts": "Сохранить .mts", "load_mts": "Открыть .mts"}
+        labels = {"snap": "Сетка вкл" if self.editor.snap_on else "Сетка вык",
+                  "undo": "Отмена", "redo": "Повтор", "save": "Сохранить",
+                  "load": "Загрузить", "play": "Играть", "back": "Назад",
+                  "save_mts": "Сохранить .mts", "load_mts": "Открыть .mts",
+                  "scripts": "Сценарии"}
+        if self._script_open:
+            labels["scripts"] = "Сценарии ×"
+        return labels
 
     def _build_toolbar(self) -> dict[str, pygame.Rect]:
         """Bottom toolbar: one button per action, sized to its own label.
@@ -203,6 +254,69 @@ class SectorEditorScreen:
         # every row onto the same y and stack the buttons on top of each other.
         top = self.height - 8 - self._toolbar_h
         return {key: rect.move(0, top) for key, rect in layout["rects"].items()}
+
+    def _spawn_type_list(self) -> list[str]:
+        """Types the scenario palette may spawn, in editor palette order."""
+        out: list[str] = []
+        for name in list(ENEMY_NAMES.values()) + list(ITEM_NAMES.values()):
+            if name in SCRIPT_SPAWN_TYPES and name not in out:
+                out.append(name)
+        # A server DB key missing from the palette is still legal in .mts/.mt1.
+        for name in sorted(SCRIPT_SPAWN_TYPES):
+            if name not in out:
+                out.append(name)
+        return out
+
+    def _script_dialog_geometry(self) -> dict:
+        """Every rect of the scenario window, for both drawing and hit-testing.
+
+        Same contract as ``_map_dropdown_geometry()``: no rect may be cached
+        from a previous frame or reconstructed from hard-coded offsets in the
+        click handler. The box lives inside the canvas and stops above the
+        status band, so neither the toolbar nor the status line is covered.
+        """
+        canvas = self.canvas
+        pad = SCRIPT_DIALOG_PAD
+        avail_h = self._status_rect().y - canvas.y - 2 * pad
+        w = min(SCRIPT_DIALOG_MAX_W,
+                max(SCRIPT_DIALOG_MIN_W, canvas.width - 2 * pad - 8))
+        h = min(SCRIPT_DIALOG_MAX_H, max(SCRIPT_DIALOG_MIN_H, avail_h))
+        box = pygame.Rect(canvas.x + (canvas.width - w) // 2,
+                          canvas.y + pad, w, h)
+        if box.bottom > self._status_rect().y - 2:
+            box.height = max(SCRIPT_DIALOG_MIN_H,
+                             self._status_rect().y - 2 - box.y)
+
+        row_h = max(18, self.tiny_font.get_height() + 4)
+        reserve = (SCRIPT_DIALOG_TITLE_H + 2 * pad
+                   + len(SCRIPT_BUTTON_ROWS) * (SCRIPT_DIALOG_BUTTON_H
+                                                + SCRIPT_DIALOG_ROW_GAP)
+                   + 20)
+        n_rows = max(SCRIPT_DIALOG_LIST_MIN,
+                     min(SCRIPT_DIALOG_LIST_MAX, (box.h - reserve) // row_h))
+        y = box.y + SCRIPT_DIALOG_TITLE_H
+        list_box = pygame.Rect(box.x + pad, y, box.w - 2 * pad, n_rows * row_h)
+        list_rects = [
+            (i, pygame.Rect(list_box.x, list_box.y + i * row_h,
+                            list_box.width, row_h - 2))
+            for i in range(n_rows)
+        ]
+        y = list_box.bottom + pad
+        buttons: dict[str, pygame.Rect] = {}
+        for row in SCRIPT_BUTTON_ROWS:
+            items = [(key, fit_width(SCRIPT_BUTTON_LABELS[key],
+                                     self.tiny_font, pad=8))
+                     for key in row]
+            layout = layout_row(items, height=SCRIPT_DIALOG_BUTTON_H, y=y,
+                                margin=pad, gap=SCRIPT_DIALOG_ROW_GAP,
+                                canvas_width=box.w, min_width=0)
+            buttons.update({key: rect.move(box.x, 0)
+                            for key, rect in layout["rects"].items()})
+            y += SCRIPT_DIALOG_BUTTON_H + SCRIPT_DIALOG_ROW_GAP
+        preview = pygame.Rect(box.x + pad, y + 2,
+                              box.w - 2 * pad, max(14, self.tiny_font.get_height() + 2))
+        return {"box": box, "list_box": list_box, "list_rows": list_rects,
+                "buttons": buttons, "preview": preview}
 
     def _status_rect(self) -> pygame.Rect:
         """Status band on the strip between the canvas and the toolbar."""
@@ -622,6 +736,30 @@ class SectorEditorScreen:
                     if self._map_list_open:
                         self._map_files = map_library.list_map_names()
                     continue
+                # The scenario window is a topmost overlay: its own rects are
+                # the only click targets while it is open, and a click inside
+                # its box is consumed so the canvas below cannot also react.
+                if self._script_open:
+                    geo = self._script_dialog_geometry()
+                    hit_button = None
+                    for key, rect in geo["buttons"].items():
+                        if rect.collidepoint(event.pos):
+                            hit_button = key
+                            break
+                    if hit_button is not None:
+                        self._script_button(hit_button)
+                        continue
+                    hit_row = None
+                    for idx, rect in geo["list_rows"]:
+                        if rect.collidepoint(event.pos):
+                            hit_row = idx
+                            break
+                    if hit_row is not None:
+                        self._script_sel = hit_row
+                        self.status = self._script_status()
+                        continue
+                    if geo["box"].collidepoint(event.pos):
+                        continue
                 # the open dropdown overlays the canvas, so it is hit-tested
                 # first: its rows must get the click, and a miss closes it
                 if self._map_list_open:
@@ -716,6 +854,16 @@ class SectorEditorScreen:
             if event.unicode and event.unicode.isprintable() and len(self.map_name) < 24:
                 self.map_name += event.unicode
             return None
+        if k == pygame.K_ESCAPE and self._script_pick:
+            self._script_pick = None
+            self.status = ("Выбор отменён, сценарий не изменён — "
+                           + self._script_status())
+            return None
+        if k == pygame.K_ESCAPE and self._script_open:
+            self._script_open = False
+            self._toolbar_changed()
+            self.status = self._script_status()
+            return None
         if k == pygame.K_ESCAPE:
             # Esc consumes half-finished tool input before it leaves the
             # screen: backing out of a staircase with three points already
@@ -760,8 +908,184 @@ class SectorEditorScreen:
             return self._create_sector()
         return None
 
+    # ── scenario dialog ────────────────────────────────────────────────
+    def _script_status(self) -> str:
+        """One-line summary of the draft; a half-authored draft stays visible."""
+        sc = self._script_draft
+        base = f"Сценарии: {len(self.editor.scripts)}"
+        if sc is None:
+            return base + " — «Сценарии» для добавления"
+        if sc.target < 0:
+            target = "цель не выбрана"
+        elif sc.target_kind == SCRIPT_TARGET_LINE:
+            target = f"линия {sc.target}"
+        else:
+            target = f"сектор {sc.target}"
+        if sc.action == SCRIPT_SPAWN:
+            point = f"@{self._fmt_num(sc.x)},{self._fmt_num(sc.y)}" \
+                if self._script_point_ready else "точка не выбрана"
+            action = f"спавн {sc.obj_type or '?'} {point}"
+        else:
+            action = (f"удалить вещь {sc.thing}"
+                      if sc.thing >= 0 else "вещь не выбрана")
+        mode = f" (клик: {self._script_pick})" if self._script_pick else ""
+        return f"{base} — пересёк {target} → {action}{mode}"
+
+    @staticmethod
+    def _fmt_num(value: float) -> str:
+        return f"{value:.0f}" if abs(value - round(value)) < 1e-9 else f"{value:.1f}"
+
+    def _script_set_type(self, index: int) -> None:
+        if not self._script_types:
+            return
+        self._script_type_i = index % len(self._script_types)
+        name = self._script_types[self._script_type_i]
+        if self._script_draft is None:
+            self._script_draft = MapScript(target=-1)
+        self._script_draft.action = SCRIPT_SPAWN
+        self._script_draft.obj_type = name
+        self._script_point_ready = False
+        self.status = f"Сценарий: тип {name}; выберите точку на карте"
+
+    def _script_button(self, key: str) -> None:
+        if key == "sc_close":
+            self._script_open = False
+            self._script_pick = None
+            self.status = self._script_status()
+            self._toolbar_changed()
+            return
+        if key == "sc_del":
+            idx = self._script_sel
+            if idx is None or not 0 <= idx < len(self.editor.scripts):
+                idx = len(self.editor.scripts) - 1
+            if idx is None:
+                self.status = "Сценарии: нечего удалять"
+                return
+            self.editor.delete_script(idx)
+            self._script_sel = None
+            self._dirty()
+            self.status = f"Сценарий {idx} удалён"
+            return
+        if key in ("sc_line", "sc_sector"):
+            if self._script_draft is None:
+                self._script_draft = MapScript(target=-1)
+            self._script_draft.target_kind = (
+                SCRIPT_TARGET_LINE if key == "sc_line" else SCRIPT_TARGET_SECTOR)
+            self._script_draft.target = -1
+            self._script_pick = "target"
+            self.status = self._script_status()
+            return
+        if key == "sc_add_cond":
+            if self._script_draft is None:
+                self._script_draft = MapScript(target=-1)
+            else:
+                self._script_draft.target = -1
+            self._script_pick = "target"
+            self.status = self._script_status()
+            return
+        if key == "sc_add_spawn":
+            if self._script_draft is None:
+                self._script_draft = MapScript(target=-1)
+            self._script_draft.action = SCRIPT_SPAWN
+            self._script_point_ready = False
+            if self._script_draft.obj_type not in SCRIPT_SPAWN_TYPES:
+                self._script_set_type(self._script_type_i)
+            if not self._script_draft.obj_type:
+                self.status = "Сценарий: нет доступных типов для спавна"
+                return
+            self._script_pick = "point"
+            self.status = self._script_status()
+            return
+        if key == "sc_add_delete":
+            if self._script_draft is None:
+                self._script_draft = MapScript(target=-1)
+            self._script_draft.action = SCRIPT_DELETE
+            self._script_draft.thing = -1
+            self._script_point_ready = False
+            self._script_pick = "point"
+            self.status = self._script_status()
+            return
+        if key == "sc_type_prev":
+            self._script_set_type(self._script_type_i - 1)
+            return
+        if key == "sc_type_next":
+            self._script_set_type(self._script_type_i + 1)
+            return
+        if key in SCRIPT_PICK_MODES:
+            if self._script_draft is None:
+                self._script_draft = MapScript(target=-1)
+            self._script_pick = SCRIPT_PICK_MODES[key]
+            self.status = self._script_status()
+
+    def _script_try_commit(self) -> None:
+        """Commit only a complete draft; invalid drafts never enter undo."""
+        sc = self._script_draft
+        if sc is None or sc.target < 0:
+            self.status = "Сценарий: сначала выберите цель"
+            return
+        if sc.action == SCRIPT_SPAWN:
+            if not self._script_point_ready:
+                self.status = "Сценарий: точка спавна не выбрана"
+                return
+            if sc.obj_type not in SCRIPT_SPAWN_TYPES:
+                self.status = f"Сценарий: тип «{sc.obj_type}» нельзя заспавнить"
+                return
+        elif sc.action == SCRIPT_DELETE and sc.thing < 0:
+            self.status = "Сценарий: вещь для удаления не выбрана"
+            return
+        err = self.editor.add_script(sc)
+        if err:
+            self.status = "Сценарий: " + err
+            return
+        self.status = f"Сценарий {len(self.editor.scripts) - 1} добавлен"
+        self._script_draft = None
+        self._script_pick = None
+        self._script_point_ready = False
+        self._script_sel = len(self.editor.scripts) - 1
+        self._dirty()
+
+    def _script_canvas_click(self, pos) -> bool:
+        """Consume a canvas click while a scenario field is being picked."""
+        if not self._script_pick or self._script_draft is None:
+            return False
+        wx, wy = self._to_world(*pos)
+        sc = self._script_draft
+        if self._script_pick == "target":
+            if sc.target_kind == SCRIPT_TARGET_LINE:
+                li = self._pick_line(wx, wy)
+                if li is None:
+                    self.status = "Сценарий: кликните по линии"
+                    return True
+                sc.target = li
+            else:
+                si = self.editor.sm.find_sector_at(wx, wy)
+                if si is None:
+                    self.status = "Сценарий: кликните внутри сектора"
+                    return True
+                sc.target = si
+            self._script_pick = None
+            self.status = self._script_status()
+            if sc.action != SCRIPT_SPAWN or self._script_point_ready \
+                    or (sc.action == SCRIPT_DELETE and sc.thing >= 0):
+                self._script_try_commit()
+            return True
+        if sc.action == SCRIPT_DELETE:
+            ti = self._pick_thing(wx, wy)
+            if ti is None:
+                self.status = "Сценарий: кликните по вещи"
+                return True
+            sc.thing = ti
+        else:
+            sc.x, sc.y = self.editor.snap(wx, wy)
+        self._script_point_ready = True
+        self._script_pick = None
+        self._script_try_commit()
+        return True
+
     def _canvas_left_down(self, pos) -> None:
         wx, wy = self._to_world(*pos)
+        if self._script_canvas_click(pos):
+            return
         if self.tool == "vertex":
             iv = self._nearest_vertex(wx, wy)
             if iv is not None:
@@ -942,6 +1266,13 @@ class SectorEditorScreen:
         self._dirty()
 
     def _button(self, key: str) -> str | None:
+        if key == "scripts":
+            self._script_open = not self._script_open
+            if not self._script_open:
+                self._script_pick = None
+            self.status = self._script_status()
+            self._toolbar_changed()
+            return None
         if key == "snap":
             self.editor.snap_on = not self.editor.snap_on
             self._dirty()
@@ -1213,6 +1544,7 @@ class SectorEditorScreen:
         self._draw_panel(surface)
         self._draw_buttons(surface)
         self._draw_map_dropdown(surface)
+        self._draw_script_dialog(surface)
         status_band = self._status_rect()
         status = self.tiny_font.render(
             ellipsize(self.status, self.tiny_font, status_band.width), True, GREEN)
@@ -1307,6 +1639,81 @@ class SectorEditorScreen:
                 "(в maps/ нет .mts / .mt1)", True, MUTED)
             surface.blit(empty, (self.name_box.x + 8, y))
 
+    def _draw_script_dialog(self, surface) -> None:
+        """Topmost scenario window; drawn from the same rects as the hit-test."""
+        if not self._script_open:
+            return
+        geo = self._script_dialog_geometry()
+        box = geo["box"]
+        pygame.draw.rect(surface, (22, 25, 37), box, border_radius=6)
+        pygame.draw.rect(surface, CYAN, box, 1, border_radius=6)
+        title = self.tiny_font.render("СЦЕНАРИИ", True, CYAN)
+        surface.blit(title, (box.x + SCRIPT_DIALOG_PAD, box.y + 3))
+        pygame.draw.rect(surface, (34, 38, 54), geo["list_box"])
+        for idx, rect in geo["list_rows"]:
+            if idx >= len(self.editor.scripts):
+                break
+            if idx == self._script_sel:
+                pygame.draw.rect(surface, SELECT, rect)
+            sc = self.editor.scripts[idx]
+            kind = "Л" if sc.target_kind == SCRIPT_TARGET_LINE else "С"
+            if sc.action == SCRIPT_SPAWN:
+                action = f"{sc.obj_type} @{self._fmt_num(sc.x)},{self._fmt_num(sc.y)}"
+            else:
+                action = f"- вещь {sc.thing}"
+            row = f"{idx}: пересёк {kind}{sc.target} → {action}"
+            surface.blit(self.tiny_font.render(
+                ellipsize(row, self.tiny_font, rect.width - 8), True, TEXT),
+                (rect.x + 4, rect.y + 1))
+        for key, rect in geo["buttons"].items():
+            bg = SELECT if (self._script_pick
+                            and SCRIPT_PICK_MODES.get(key) == self._script_pick) \
+                else PANEL
+            pygame.draw.rect(surface, bg, rect, border_radius=4)
+            pygame.draw.rect(surface, MUTED, rect, 1, border_radius=4)
+            label = SCRIPT_BUTTON_LABELS[key]
+            if key in ("sc_type_prev", "sc_type_next") and self._script_types:
+                label = self._script_types[self._script_type_i]
+            txt = self.tiny_font.render(
+                ellipsize(label, self.tiny_font, rect.width - 6), True, TEXT)
+            surface.blit(txt, (rect.centerx - txt.get_width() // 2,
+                               rect.centery - txt.get_height() // 2))
+        hint = self._script_status()
+        surface.blit(self.tiny_font.render(
+            ellipsize(hint, self.tiny_font, geo["preview"].width),
+            True, GREEN), geo["preview"])
+
+    def _script_ghost_surface(self, color: tuple) -> pygame.Surface:
+        """Cached translucent marker — no new Surface per frame."""
+        key = tuple(color)
+        surf = self._script_ghost_cache.get(key)
+        if surf is None:
+            surf = pygame.Surface((18, 18), pygame.SRCALPHA)
+            pygame.draw.circle(surf, (*color, 120), (9, 9), 8)
+            pygame.draw.circle(surf, (*color, 210), (9, 9), 8, 1)
+            self._script_ghost_cache[key] = surf
+        return surf
+
+    def _draw_script_ghosts(self, surface) -> None:
+        """Editor-only spawn previews: never a Thing and never sent to server."""
+        scripts = list(self.editor.scripts)
+        draft = self._script_draft
+        if (draft is not None and draft.action == SCRIPT_SPAWN
+                and self._script_point_ready):
+            scripts.append(draft)
+        for sc in scripts:
+            if sc.action != SCRIPT_SPAWN:
+                continue
+            pos = self._to_screen(sc.x, sc.y)
+            if not self.canvas.collidepoint(pos):
+                continue
+            color = ((220, 90, 90) if sc.obj_type in ENEMY_NAMES.values()
+                     else (240, 220, 90))
+            ghost = self._script_ghost_surface(color)
+            surface.blit(ghost, (pos[0] - 9, pos[1] - 9))
+            label = self.tiny_font.render(sc.obj_type, True, CYAN)
+            surface.blit(label, (pos[0] + 10, pos[1] - label.get_height() // 2))
+
     def _draw_buttons(self, surface) -> None:
         labels = self._button_labels()
         for key, rect in self.buttons.items():
@@ -1329,6 +1736,7 @@ class SectorEditorScreen:
         surface.blit(self._base, (rect.x, rect.y))
         pygame.draw.rect(surface, ACCENT, rect, 1)
         self._draw_things(surface)
+        self._draw_script_ghosts(surface)
         self._draw_selector(surface)
         if self.precious is not None and self.tool == "line":
             sx, sy = self._to_screen(self.precious[1], self.precious[2])

@@ -102,7 +102,7 @@ try:
         for stick, button in ((0.6, 0.6), (1.0, 1.0), (1.6, 1.6)):
             layout = TouchLayout(*size, stick_scale=stick, button_scale=button)
             w, h = size
-            for name in ("fire", "dash", "use", "wprev", "wnext"):
+            for name in ("fire", "dash", "jump", "use", "wprev", "wnext"):
                 rect = layout.rect_for(name)
                 check(rect.left >= 0 and rect.top >= 0
                       and rect.right <= w and rect.bottom <= h,
@@ -121,7 +121,7 @@ try:
                 # Measured to the nearest point of the rect, not to its centre:
                 # the corner of a neighbouring button is the only place a base
                 # could actually intersect it.
-                for name in ("fire", "dash", "use", "wprev", "wnext"):
+                for name in ("fire", "dash", "jump", "use", "wprev", "wnext"):
                     rect = layout.rect_for(name)
                     cx, cy = layout.stick_center(a)
                     nx = min(max(cx, rect.left), rect.right)
@@ -129,7 +129,7 @@ try:
                     check(math.dist((cx, cy), (nx, ny)) > layout.radius,
                           f"{name} overlaps the {a} stick at {size}")
             # Buttons never overlap each other.
-            names = ("fire", "dash", "use", "wprev", "wnext")
+            names = ("fire", "dash", "jump", "use", "wprev", "wnext")
             for i, a in enumerate(names):
                 for b in names[i + 1:]:
                     check(not layout.rect_for(a).colliderect(layout.rect_for(b)),

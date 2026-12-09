@@ -41,18 +41,22 @@ FOCAL = 750.0
 class FlatMaps:
     """Precomputed offset maps for one internal buffer resolution.
 
-    Instances are immutable geometry (keyed by ``(IW, IH)``) and safe to share
-    across frames and scenes (see :func:`get_maps`).
+    Instances are immutable geometry (keyed by ``(IW, IH, focal, FOV, horizon)``)
+    and safe to share across frames and scenes (see :func:`get_maps`).
+
+    ``hc`` is the horizon row.  The camera pitch is a y-shear, so the horizon
+    moves and the row-depth map has to be rebuilt around it; ``None`` keeps the
+    flat world's centre row, which is what every non-pitched caller wants.
     """
 
     __slots__ = ("iw", "ih", "hc", "focal", "u_off", "v_off_floor",
                  "v_off_ceil", "_cols")
 
     def __init__(self, iw: int, ih: int, focal: float = FOCAL,
-                 fov: float | None = None) -> None:
+                 fov: float | None = None, hc: float | None = None) -> None:
         self.iw = int(iw)
         self.ih = int(ih)
-        self.hc = ih / 2.0
+        self.hc = ih / 2.0 if hc is None else float(hc)
         self.focal = float(focal)
         # FOV is read at build time, not bound at import: `const.FOV` is
         # rewritten by the settings screen, and a copy captured here would keep
@@ -130,23 +134,37 @@ class FlatMaps:
 
 
 _MAPS: dict[tuple, FlatMaps] = {}
+#: Horizon rows are quantized by the pitch and change while the player looks
+#: around, so the key space is not tiny.  A hard cap keeps a long mouse sweep
+#: from turning a cache into a leak; a rebuilt map is a few hundred floats.
+_MAPS_MAX = 32
 
 
 def get_maps(iw: int, ih: int, focal: float = FOCAL,
-             fov: float | None = None) -> FlatMaps:
+             fov: float | None = None,
+             hc: float | None = None) -> FlatMaps:
     """Cached offset maps for an internal resolution (shared across frames).
 
     ``focal`` is the perspective factor in buffer rows (defaults to the module
     ``FOCAL``); sector rendering passes the viewport-scaled focal so flat depth
     matches the wall projections in the same framebuffer. ``fov`` defaults to
     the live ``const.FOV`` and is part of the cache key, so changing FOV in the
-    settings rebuilds the column map instead of reusing a stale one."""
+    settings rebuilds the column map instead of reusing a stale one.
+
+    ``hc`` is the horizon row (the camera pitch shifts it); ``None`` is the
+    flat centre row.  It is part of the key for the same reason FOV is: a
+    pitched frame must not sample a map built for the unpitched horizon.
+    """
     if fov is None:
         fov = const.FOV
-    key = (int(iw), int(ih), float(focal), float(fov))
+    if hc is None:
+        hc = ih / 2.0
+    key = (int(iw), int(ih), float(focal), float(fov), round(float(hc), 3))
     m = _MAPS.get(key)
     if m is None:
-        m = FlatMaps(key[0], key[1], focal=key[2], fov=key[3])
+        if len(_MAPS) >= _MAPS_MAX:
+            _MAPS.clear()
+        m = FlatMaps(key[0], key[1], focal=key[2], fov=key[3], hc=key[4])
         _MAPS[key] = m
     return m
 

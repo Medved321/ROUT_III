@@ -14,7 +14,7 @@ import random
 from shared.components import (
     EntityManager, Position, Velocity, Rotation,
     Health, Player, Collider, WeaponComponent, Dash, Armor, Powerup, Keys,
-    Stats,
+    Stats, Gravity, CollisionData, JumpState,
 )
 from shared.map_data import GameMap, TILE
 from shared.sector_map import SectorMap, KEY_BITS, EYE_HEIGHT, ACTOR_HEIGHT
@@ -33,6 +33,7 @@ from server.game_data import (
     corpse_lifetime, dash_cooldown_ticks, dash_ticks, door_close_ticks,
     door_hold_ticks, door_open_ticks, impact_ttl, infight_ticks,
     item_spec, max_move_step_px, pvp_match_ticks, ranged_db,
+    JUMP_SPEED_PX_PER_SEC, GRAVITY_PX_PER_SEC2, jump_cooldown_ticks,
 )
 from server.weapons import _damage_enemy
 
@@ -203,6 +204,12 @@ class GameWorld:
         self.entities.add_component(eid, Collider(PLAYER_RADIUS))
         self.entities.add_component(eid, WeaponComponent())
         self.entities.add_component(eid, Dash())
+        # Vertical physics: grounded by default (standing on the spawn support).
+        # Jump is player-only for now; enemies keep their step-only movement.
+        self.entities.add_component(eid, Gravity())
+        self.entities.add_component(eid, CollisionData(grounded=True,
+                                                       ground_z=self._ground_z(sx, sy)))
+        self.entities.add_component(eid, JumpState())
         # Zeroed, not defaulted to a full kit: a player who has never seen an
         # armor pickup must not start the map wearing one.
         self.entities.add_component(eid, Armor())
@@ -605,6 +612,14 @@ class GameWorld:
         if pressed and not prev:
             self.try_use(eid)
 
+    def apply_jump_input(self, eid: int, jump: bool) -> None:
+        """Latch a jump request.  Consumed by ``_update_vertical`` on the tick."""
+        if not jump:
+            return
+        js = self.entities.get_component(eid, JumpState)
+        if js is not None:
+            js.jump_request = True
+
     def try_use(self, eid: int) -> int:
         """Open (or re-hold) the nearest door ahead; return the reason code.
 
@@ -672,6 +687,23 @@ class GameWorld:
             return self.game_map.can_move_px(x, y, r, self._blocked_doors)
         return self.game_map.can_move_px(x, y, r)
 
+    def can_move_air_px(self, x: float, y: float, r: float,
+                        feet_z: float, height: float) -> bool:
+        """Airborne passability, including the dynamic door set.
+
+        Airborne actors use the volume test of ``can_move_air_px`` instead of
+        the floor-step rule of ``can_move_px`` (a jump must be able to reach a
+        ledge taller than ``STEP_HEIGHT``), but the door set must still block
+        them: it is the same "one passability rule" as walking.  Flat maps have
+        no heights, so their plan-view answer is the whole answer.
+        """
+        air = getattr(self.game_map, "can_move_air_px", None)
+        if air is None:
+            return self.can_move_px(x, y, r)
+        if self._blocked_doors:
+            return air(x, y, r, feet_z, height, self._blocked_doors)
+        return air(x, y, r, feet_z, height)
+
     def has_los_px(self, x1: float, y1: float, x2: float, y2: float,
                    z1: float | None = None, z2: float | None = None) -> bool:
         if self._blocked_doors:
@@ -708,6 +740,7 @@ class GameWorld:
         self._update_dash()
         self._update_fire_cooldowns()
         self._update_shooting_flags()
+        self._update_vertical()
         self._update_enemies()
         self._update_bullets()
         self._update_impacts()
@@ -733,6 +766,8 @@ class GameWorld:
             pos: Position = comps[Position]
             vel: Velocity = comps[Velocity]
             r = comps[Collider].radius
+            col = self.entities.get_component(eid, CollisionData)
+            grounded = True if col is None else col.grounded
             # can_move_px() only tests the destination, so a dash step could
             # land past a solid sector linedef (zero thickness).  Steps within
             # MAX_MOVE_STEP_PX -- i.e. every ordinary walking step -- take the
@@ -740,25 +775,38 @@ class GameWorld:
             # split into equal sub-steps and stop at the first blocked one.
             moved = False
             if vel.dx != 0.0:
-                moved = self._advance_axis(pos, vel.dx, r, 0, eid)
+                moved = self._advance_axis(pos, vel.dx, r, 0, eid, grounded)
             if vel.dy != 0.0 and not moved:
-                moved = self._advance_axis(pos, vel.dy, r, 1, eid)
+                moved = self._advance_axis(pos, vel.dy, r, 1, eid, grounded)
             vel.dx = 0.0
             vel.dy = 0.0
+            # Grounded walking keeps the old rule: support_at() limits both
+            # up-steps and down-steps to STEP_HEIGHT, so walking off a ledge is
+            # blocked, not a fall.  Gravity applies only after an explicit jump
+            # (or any other source that sets grounded=False).
 
     def _step_free(self, pos: Position, nxt: float, r: float,
-                   axis: int) -> float | None:
+                   axis: int, grounded: bool = True) -> float | None:
         """Destination's support height, or ``None`` when the step is blocked.
 
         ``can_move_px`` answers the plan-view question (walls, doors); the
-        support query answers the vertical one — a slab border is not a wall,
+        support query answers the vertical one -- a slab border is not a wall,
         so an actor may pass under it or step onto it only when ``support_at``
         finds a surface within ``STEP_HEIGHT`` with ``ACTOR_HEIGHT`` of
         clearance.  Tile maps have no heights, so they keep their old answer
         and a constant ground of 0.
+
+        When ``grounded`` is False the actor is airborne: walls, ``solid``
+        linedefs and shut doors still block, but a floor step does not (the
+        body volume test in ``can_move_air_px`` decides instead), and ``z`` is
+        NOT snapped to a support -- gravity owns vertical motion until landing.
         """
         x = nxt if axis == 0 else pos.x
         y = pos.y if axis == 0 else nxt
+        if not grounded:
+            if not self.can_move_air_px(x, y, r, pos.z, ACTOR_HEIGHT):
+                return None
+            return pos.z
         if not self.can_move_px(x, y, r):
             return None
         support_at = getattr(self.game_map, "support_at", None)
@@ -889,7 +937,8 @@ class GameWorld:
         return x2, y2
 
     def _advance_axis(self, pos: Position, step: float, r: float,
-                      axis: int, eid: int | None = None) -> bool:
+                      axis: int, eid: int | None = None,
+                      grounded: bool = True) -> bool:
         """Advance ``pos`` along one axis by ``step``, stopping at the first
         blocked sub-step.  Axes stay independent, so wall sliding is preserved.
 
@@ -913,7 +962,7 @@ class GameWorld:
                     # Crossed a portal whose landing is unusable: keep the
                     # actor on this side instead of walking through the wall.
                     return False
-            z = self._step_free(pos, nxt, r, axis)
+            z = self._step_free(pos, nxt, r, axis, grounded)
             if z is not None:
                 self._set_axis(pos, nxt, axis)
                 pos.z = z
@@ -934,7 +983,7 @@ class GameWorld:
                     return True
                 if hit is False:
                     return False
-            z = self._step_free(pos, nxt, r, axis)
+            z = self._step_free(pos, nxt, r, axis, grounded)
             if z is None:
                 break
             self._set_axis(pos, nxt, axis)
@@ -946,6 +995,20 @@ class GameWorld:
         """Host floor under a point: camera, spawn and item heights."""
         floor_under = getattr(self.game_map, "floor_under", None)
         return float(floor_under(x, y)) if floor_under is not None else 0.0
+
+    def _support_below(self, x: float, y: float, z: float,
+                       allow_platforms: bool = True) -> float | None:
+        """Surface at or below ``z`` for landing / ledge detection."""
+        support_below = getattr(self.game_map, "support_below", None)
+        if support_below is None:
+            return 0.0
+        return support_below(x, y, z, allow_platforms=allow_platforms)
+
+    def _ceiling_above(self, x: float, y: float, z: float) -> float | None:
+        ceiling_above = getattr(self.game_map, "ceiling_above", None)
+        if ceiling_above is None:
+            return 256.0
+        return ceiling_above(x, y, z)
 
     def _enemy_step_ok(self, en: dict, nx: float, ny: float) -> float | None:
         """Enemy move: plan-view test plus height/support check.
@@ -967,6 +1030,98 @@ class GameWorld:
             pos.x = value
         else:
             pos.y = value
+
+    # ------------------------------------------------------------------
+    #  Vertical physics (jump + gravity)
+    # ------------------------------------------------------------------
+    def _update_vertical(self) -> None:
+        """Integrate vertical motion for actors that carry physics components.
+
+        Only players own ``CollisionData``/``JumpState``/``Gravity`` today, so
+        the loop is the player roster rather than every moving entity.  The
+        three states are:
+
+        * **grounded** -- ``z`` stays glued to ``support_at`` (walking keeps
+          its ``STEP_HEIGHT`` rule), ``dz`` is zero and a jump request starts
+          the hop;
+        * **rising** -- gravity slows ``dz``; the head stops at the nearest
+          ceiling (a slab underside included) and the actor is pushed back
+          down;
+        * **falling** -- the landing surface is the highest one at or below
+          the feet *before* the step (``support_below``), so a fast fall cannot
+          tunnel through a platform it passed this tick.
+
+        Runs after the horizontal pass, so a jump requested by this tick's
+        input is applied before the same tick's integration.
+        """
+        dt = self.tick_interval
+        for eid, comps in self.entities.query(Position, Velocity, CollisionData):
+            pos: Position = comps[Position]
+            vel: Velocity = comps[Velocity]
+            col: CollisionData = comps[CollisionData]
+            js = self.entities.get_component(eid, JumpState)
+
+            # Consume a jump request (one-shot).  A request that arrives while
+            # airborne or on the landing recovery is discarded, never buffered:
+            # holding the key must not bunny-hop.
+            if js is not None:
+                # The countdown only runs while grounded: it is a landing
+                # recovery, not a hop timer.  Running it mid-air would let the
+                # 0.3 s expire during the 0.9 s flight and make it dead state.
+                if col.grounded and js.jump_cooldown_ticks > 0:
+                    js.jump_cooldown_ticks -= 1
+                want_jump = js.jump_request
+                js.jump_request = False
+                if want_jump and col.grounded and js.jump_cooldown_ticks <= 0:
+                    vel.dz = JUMP_SPEED_PX_PER_SEC
+                    col.grounded = False
+                    js.jump_cooldown_ticks = jump_cooldown_ticks(self.tick_rate)
+                js.can_jump = col.grounded and js.jump_cooldown_ticks <= 0
+
+            if col.grounded:
+                # Walking owns z: support_at() limits both up- and down-steps
+                # to STEP_HEIGHT.  Jumps are the only way past that limit.
+                support_at = getattr(self.game_map, "support_at", None)
+                sup = 0.0 if support_at is None else support_at(
+                    pos.x, pos.y, pos.z)
+                if sup is not None:
+                    pos.z = sup
+                    col.ground_z = sup
+                vel.dz = 0.0
+                continue
+
+            grav = self.entities.get_component(eid, Gravity)
+            g = (grav.strength if grav is not None and grav.enabled
+                 else GRAVITY_PX_PER_SEC2)
+            vel.dz -= g * dt
+            new_z = pos.z + vel.dz * dt
+
+            if vel.dz > 0.0:
+                # Rising: the body must not cross the ceiling.  Clamping the
+                # feet against ACTOR_HEIGHT is what turns a jump under a low
+                # slab into a bump instead of a pass-through.
+                ceil = self._ceiling_above(pos.x, pos.y, pos.z)
+                if ceil is not None and new_z + ACTOR_HEIGHT > ceil:
+                    new_z = ceil - ACTOR_HEIGHT
+                    vel.dz = 0.0
+                pos.z = new_z
+                continue
+
+            # Falling: the highest surface between the previous feet height and
+            # the new one is where the fall ends.  Asking support_below() at the
+            # NEW height would skip a platform the feet crossed this tick.
+            land = self._support_below(pos.x, pos.y, pos.z)
+            if land is None:
+                # No surface under the column at all: keep the actor in the
+                # world on the host floor instead of letting it fall forever.
+                land = self._ground_z(pos.x, pos.y)
+            if new_z <= land:
+                pos.z = land
+                col.grounded = True
+                col.ground_z = land
+                vel.dz = 0.0
+            else:
+                pos.z = new_z
 
     # ------------------------------------------------------------------
     #  Dash timers
@@ -1662,10 +1817,20 @@ class GameWorld:
         vel = self.entities.get_component(eid, Velocity)
         if vel is not None:
             vel.dx = vel.dy = 0.0
+            vel.dz = 0.0
         dash = self.entities.get_component(eid, Dash)
         if dash is not None:
             dash.ticks = 0
             dash.cooldown = 0
+        col = self.entities.get_component(eid, CollisionData)
+        if col is not None:
+            col.grounded = True
+            col.ground_z = pos.z
+        js = self.entities.get_component(eid, JumpState)
+        if js is not None:
+            js.can_jump = True
+            js.jump_cooldown_ticks = 0
+            js.jump_request = False
         wp = self.entities.get_component(eid, WeaponComponent)
         if wp is not None:
             wp.fire_cooldown = 0

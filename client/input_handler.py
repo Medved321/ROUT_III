@@ -13,6 +13,10 @@ from client.touch_controls import TouchControls
 # blocked resize drag or a debugger break must not make the camera jump.
 MAX_TURN_DT = 0.1
 
+# Peak pitch rate for the keyboard (tractor mode Up/Down), rad/s.  Slower than
+# the yaw turn on purpose: looking up is a glance, not a second steering axis.
+KEYBOARD_PITCH_SPEED = 1.6
+
 # How long one tap of the touch "use" button keeps the flag up.  The input
 # stream is unreliable UDP at 25 Hz, so a single-frame pulse would be lost with
 # the first dropped packet; a press is one attempt on the server either way
@@ -29,6 +33,13 @@ DASH_KEYS = {
     ),
     # The touch overlay reports its own dash edge; no keyboard key is a second
     # trigger (one action, one button -- the same rule the tractor follows).
+    CONTROL_MODE_TOUCH: (),
+}
+
+# Jump is a press edge (one request per key press), like dash.
+JUMP_KEYS = {
+    CONTROL_MODE_MOUSE: (getattr(pygame, "K_LCTRL", None), getattr(pygame, "K_RCTRL", None)),
+    CONTROL_MODE_TRACTOR: (getattr(pygame, "K_LCTRL", None), getattr(pygame, "K_RCTRL", None)),
     CONTROL_MODE_TOUCH: (),
 }
 
@@ -69,10 +80,15 @@ class InputHandler:
         self.move_x: int = 0
         self.move_y: int = 0
         self.rotate_delta: float = 0.0
+        # Camera pitch for this frame, radians; positive looks up.  Like the
+        # yaw it is view state with no wire format -- the server does not know
+        # the camera exists -- so it never rides in PLAYER_INPUT.
+        self.pitch_delta: float = 0.0
         self.shoot: bool = False
         self.shoot_pressed: bool = False  # fresh fire intent this frame
         self.dash: bool = False          # dash key held
         self.dash_pressed: bool = False  # fresh dash key press this frame (one dash)
+        self.jump_pressed: bool = False  # fresh jump key press this frame
         self._use_key: bool = False      # "use" key (E) held: opens a door
         self.weapon_id: int = 1  # index into WPN (0=chainsaw ... 5=SSG)
         self.quit_requested: bool = False
@@ -170,6 +186,7 @@ class InputHandler:
         self.shoot_pressed = False
         self.dash = False
         self.dash_pressed = False
+        self.jump_pressed = False
         self._use_key = False
         self.pause_requested = False
         self.window_events.clear()
@@ -224,6 +241,7 @@ class InputHandler:
             self.shoot = True
 
         dash_keys = DASH_KEYS[self.control_mode]
+        jump_keys = JUMP_KEYS[self.control_mode]
         for event in pygame.event.get():
             if event.type == pygame.QUIT:
                 self.quit_requested = True
@@ -241,6 +259,8 @@ class InputHandler:
                 # player exactly one dash per press.
                 self.dash = True
                 self.dash_pressed = True
+            elif event.type == pygame.KEYDOWN and event.key in jump_keys:
+                self.jump_pressed = True
             elif event.type == pygame.KEYDOWN and event.key in fire_keys:
                 self.shoot = True
                 self.shoot_pressed = True
@@ -332,6 +352,8 @@ class InputHandler:
         if touch.dash_pressed:
             self.dash = True
             self.dash_pressed = True
+        if touch.jump_pressed:
+            self.jump_pressed = True
         if touch.use_pressed:
             self._touch_use_until = time.monotonic() + TOUCH_USE_HOLD
         if touch.weapon_step:
@@ -364,6 +386,7 @@ class InputHandler:
         self.shoot_pressed = False
         self.dash = False
         self.dash_pressed = False
+        self.jump_pressed = False
 
     def _update_keyboard_turn(self, keys) -> None:
         """Steer with Left/Right at a frame-rate independent rate.

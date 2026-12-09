@@ -82,6 +82,7 @@ class FakeInput:
         self.shoot = shoot
         self.shoot_pressed = pressed
         self.dash_pressed = False
+        self.jump_pressed = False
         self.rotate_delta = 0.0
 
     def update(self):

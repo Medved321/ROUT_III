@@ -48,10 +48,11 @@ L_SUBSECTORS = "SSECTORS"
 L_NODES = "NODES"
 L_REJECT = "REJECT"
 L_SFLAGS = "SFLAGS"
+L_SCRIPTS = "SCRIPTS"
 
 ALL_LUMPS = (
     L_VERTEXES, L_LINEDEFS, L_SIDEDEFS, L_SECTORS, L_THINGS, L_NAMES,
-    L_SEGS, L_SUBSECTORS, L_NODES, L_REJECT, L_SFLAGS,
+    L_SEGS, L_SUBSECTORS, L_NODES, L_REJECT, L_SFLAGS, L_SCRIPTS,
 )
 
 # --- geometry lump record formats (big-endian, task 1.2) -------------------
@@ -70,6 +71,27 @@ LINE_OFFSET = 2**32 - 1  # u32 sentinel for "no sidedef" (-1)
 FLAT_OFFSET = 2**32 - 1  # u32 sentinel for missing texture name
 
 N_SIDEDEF_TEX = 3   # upper / mid / lower
+
+# --- map scripts (SCRIPTS lump) -------------------------------------------
+# Optional lump: absent means "no scripts", so maps authored before this
+# feature keep their exact bytes. Record layout is big-endian:
+#   u16 count, then per script:
+#   u8 cond, u8 target_kind, u16 target, u8 action, u8 obj_type_len,
+#   obj_type_len bytes UTF-8, f32 x, f32 y, u16 thing (0xFFFF = none).
+SCRIPT_COUNT_STRUCT = struct.Struct("!H")
+SCRIPT_HEAD_STRUCT = struct.Struct("!BBHBB")
+SCRIPT_TAIL_STRUCT = struct.Struct("!ffH")
+SCRIPT_NO_THING = 0xFFFF
+
+SCRIPT_COND_CODES = {"cross": 0}
+SCRIPT_TARGET_CODES = {"line": 0, "sector": 1}
+SCRIPT_ACTION_CODES = {"spawn": 0, "delete": 1}
+SCRIPT_COND_NAMES = {v: k for k, v in SCRIPT_COND_CODES.items()}
+SCRIPT_TARGET_NAMES = {v: k for k, v in SCRIPT_TARGET_CODES.items()}
+SCRIPT_ACTION_NAMES = {v: k for k, v in SCRIPT_ACTION_CODES.items()}
+
+SsScript = tuple[str, str, int, str, str, float, float, int]
+"""script: (cond, target_kind, target, action, obj_type, x, y, thing)."""
 
 # --- BSP lump record formats (big-endian, task 2.1) ------------------------
 SEG_STRUCT = struct.Struct("!IIIBf")
@@ -402,6 +424,86 @@ def decode_things(data: bytes) -> list[tuple[float, float, int, int, float]]:
         x, y, type_idx, angle, z = THING_STRUCT.unpack_from(
             data, i * THING_STRUCT.size)
         out.append((x, y, type_idx, angle, z))
+    return out
+
+
+def encode_scripts(scripts: list[SsScript]) -> bytes:
+    """Encode authored scenarios; empty input yields an empty SCRIPTS lump."""
+    count = len(scripts)
+    if count > 0xFFFF:
+        raise Mt1Error(Mt1Code.TOO_MANY_LUMPS, f"SCRIPTS: {count} records")
+    out = bytearray(SCRIPT_COUNT_STRUCT.pack(count))
+    for cond, target_kind, target, action, obj_type, x, y, thing in scripts:
+        try:
+            cond_code = SCRIPT_COND_CODES[cond]
+        except KeyError:
+            raise Mt1Error(Mt1Code.OUT_OF_RANGE,
+                           f"SCRIPTS: unknown condition «{cond}»") from None
+        try:
+            target_code = SCRIPT_TARGET_CODES[target_kind]
+        except KeyError:
+            raise Mt1Error(Mt1Code.OUT_OF_RANGE,
+                           f"SCRIPTS: unknown target «{target_kind}»") from None
+        try:
+            action_code = SCRIPT_ACTION_CODES[action]
+        except KeyError:
+            raise Mt1Error(Mt1Code.OUT_OF_RANGE,
+                           f"SCRIPTS: unknown action «{action}»") from None
+        name = obj_type.encode("utf-8")
+        if len(name) > 0xFF or not 0 <= target <= 0xFFFF:
+            raise Mt1Error(Mt1Code.OUT_OF_RANGE,
+                           "SCRIPTS: target or type name out of range")
+        thing_code = SCRIPT_NO_THING if thing < 0 else thing
+        if not 0 <= thing_code <= 0xFFFF:
+            raise Mt1Error(Mt1Code.OUT_OF_RANGE,
+                           f"SCRIPTS: thing {thing} out of range")
+        out += SCRIPT_HEAD_STRUCT.pack(cond_code, target_code, target,
+                                       action_code, len(name))
+        out += name
+        out += SCRIPT_TAIL_STRUCT.pack(float(x), float(y), thing_code)
+    return bytes(out)
+
+
+def decode_scripts(data: bytes | None) -> list[SsScript]:
+    """Decode a SCRIPTS lump; missing or empty lump means no scenarios."""
+    if not data:
+        return []
+    if len(data) < SCRIPT_COUNT_STRUCT.size:
+        raise Mt1Error(Mt1Code.MALFORMED_LUMP, "SCRIPTS: truncated count")
+    (count,) = SCRIPT_COUNT_STRUCT.unpack_from(data, 0)
+    pos = SCRIPT_COUNT_STRUCT.size
+    out: list[SsScript] = []
+    for i in range(count):
+        if pos + SCRIPT_HEAD_STRUCT.size > len(data):
+            raise Mt1Error(Mt1Code.MALFORMED_LUMP,
+                           f"SCRIPTS: truncated script {i}")
+        cond, target_kind, target, action, name_len = \
+            SCRIPT_HEAD_STRUCT.unpack_from(data, pos)
+        pos += SCRIPT_HEAD_STRUCT.size
+        if pos + name_len + SCRIPT_TAIL_STRUCT.size > len(data):
+            raise Mt1Error(Mt1Code.MALFORMED_LUMP,
+                           f"SCRIPTS: truncated script {i} payload")
+        raw = data[pos:pos + name_len]
+        pos += name_len
+        try:
+            obj_type = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise Mt1Error(Mt1Code.MALFORMED_LUMP,
+                           f"SCRIPTS: invalid type name in script {i}") from exc
+        x, y, thing = SCRIPT_TAIL_STRUCT.unpack_from(data, pos)
+        pos += SCRIPT_TAIL_STRUCT.size
+        try:
+            cond_name = SCRIPT_COND_NAMES[cond]
+            target_name = SCRIPT_TARGET_NAMES[target_kind]
+            action_name = SCRIPT_ACTION_NAMES[action]
+        except KeyError as exc:
+            raise Mt1Error(Mt1Code.OUT_OF_RANGE,
+                           f"SCRIPTS: unknown code in script {i}") from exc
+        out.append((cond_name, target_name, target, action_name, obj_type,
+                    x, y, -1 if thing == SCRIPT_NO_THING else thing))
+    if pos != len(data):
+        raise Mt1Error(Mt1Code.MALFORMED_LUMP,
+                       f"SCRIPTS: {len(data) - pos} trailing bytes")
     return out
 
 

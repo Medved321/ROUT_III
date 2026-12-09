@@ -146,6 +146,24 @@ def ensure_hud_fonts() -> None:
         gs.font, gs.sm_font = hit
 
 
+def pitch_shift() -> float:
+    """Screen rows the horizon moves at the current camera pitch.
+
+    ``gs.pitch`` is a *y-shear*, not a true camera rotation: the world is 2.5D
+    and every projection already draws relative to a horizon row, so looking up
+    is one translation of that row.  Positive pitch (looking up) moves the
+    horizon **down** the screen.  The value is in window pixels -- the tile
+    path and the sprite projection work in that space already; a render buffer
+    scales it by its own rows-per-window-pixel.
+
+    One owner for this number, like ``project_point``: walls, flats, sprites,
+    particles and platform slabs all read it, so they cannot disagree about
+    where the horizon is.  Clamping happens where the pitch is changed (the
+    client), not here.
+    """
+    return math.tan(gs.pitch) * TILE_FOCAL
+
+
 def _tile_ground_y(vh: float, vy: int, perp: float) -> float:
     """Screen y of the floor at perpendicular distance ``perp`` (tile path).
 
@@ -154,9 +172,11 @@ def _tile_ground_y(vh: float, vy: int, perp: float) -> float:
     ``sh = TILE*750/dist``), written out.  It is *not* the naive
     ``center + CAM_Z*focal/dist``: the ``- sh/4`` term is a real part of where
     this renderer considers the ground to be, and dropping it leaves
-    particles floating above the sprites that stand on the same spot.
+    particles floating above the sprites that stand on the same spot.  The
+    horizon term moves with the camera pitch, exactly like the wall columns.
     """
-    return vy + vh / 2 + (CAM_Z - TILE / 4.0) * TILE_FOCAL / (perp + 0.1)
+    return (vy + vh / 2 + pitch_shift()
+            + (CAM_Z - TILE / 4.0) * TILE_FOCAL / (perp + 0.1))
 
 
 def project_point(x: float, y: float, world_h: float,

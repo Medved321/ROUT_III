@@ -13,11 +13,13 @@ from shared.sector_map import (
     DOOR_LOCK_BY_TEXTURE, DOOR_TEXTURE_BY_LOCK, DOOR_TEXTURE_NONE,
     MAX_SECTOR_HEIGHT, MIN_PLATFORM_THICKNESS, MIN_SECTOR_HEIGHT,
     PORTAL_EXIT_AUTO, PORTAL_EXIT_BACK, PORTAL_EXIT_FRONT,
-    SPECIAL_DOORS, SPECIAL_PORTAL, STEP_HEIGHT,
-    LineDef, Sector, SectorMap, SideDef, Thing, Vertex,
+    SCRIPT_DELETE, SCRIPT_SPAWN, SCRIPT_SPAWN_TYPES, SCRIPT_TARGET_LINE,
+    SCRIPT_TARGET_SECTOR, SPECIAL_DOORS, SPECIAL_PORTAL, STEP_HEIGHT,
+    LineDef, MapScript, Sector, SectorMap, SideDef, Thing, Vertex,
 )
 
-ENTITY_KINDS = ("vertices", "linedefs", "sidedefs", "sectors", "things")
+ENTITY_KINDS = ("vertices", "linedefs", "sidedefs", "sectors", "things",
+                "scripts")
 GRID_DEFAULT = 16
 
 # ── stairs ────────────────────────────────────────────────────────────────
@@ -129,6 +131,10 @@ def _item_from_json(kind: str, item) -> object:
         return Sector(int(item[0]), int(item[1]), str(item[2]), str(item[3]),
                       int(item[4]), int(item[5]), int(item[6]),
                       bool(item[7]) if len(item) > 7 else False)
+    if kind == "scripts":
+        return MapScript(str(item[0]), str(item[1]), int(item[2]),
+                         str(item[3]), str(item[4]), float(item[5]),
+                         float(item[6]), int(item[7]))
     return Thing(float(item[0]), float(item[1]), str(item[2]), int(item[3]),
                  float(item[4]))
 
@@ -209,6 +215,11 @@ def _apply_item(obj, kind: str, item) -> None:
             int(item[4]), int(item[5]), int(item[6]))
         if hasattr(obj, 'floating') and len(item) > 7:
             obj.floating = bool(item[7])
+    elif kind == "scripts":
+        (obj.cond, obj.target_kind, obj.target, obj.action, obj.obj_type,
+         obj.x, obj.y, obj.thing) = (
+            str(item[0]), str(item[1]), int(item[2]), str(item[3]),
+            str(item[4]), float(item[5]), float(item[6]), int(item[7]))
     else:
         obj.x, obj.y, obj.type, obj.angle, obj.z = (
             float(item[0]), float(item[1]), str(item[2]), int(item[3]),
@@ -367,6 +378,10 @@ class SectorEditor:
     def things(self) -> list[Thing]:
         return self.sm.things
 
+    @property
+    def scripts(self) -> list[MapScript]:
+        return self.sm.scripts
+
     # ── vertex operations ─────────────────────────────────────────────
     def add_vertex(self, x: float, y: float) -> int:
         x, y = self.snap(x, y)
@@ -417,6 +432,28 @@ class SectorEditor:
         self._after_mutate()
 
     # ── generic entity removal ────────────────────────────────────────
+    def _retarget_scripts(self, lines: set[int], sectors: set[int],
+                          line_map: dict[int, int],
+                          sector_map: dict[int, int]) -> None:
+        """Drop scripts whose target dies, renumber the survivors in place.
+
+        Called from the same mutation step as the geometry deletion so undo
+        restores both together; leaving a stale index would silently point a
+        scenario at an unrelated wall or room.
+        """
+        kept: list[MapScript] = []
+        for sc in self.scripts:
+            if sc.target_kind == SCRIPT_TARGET_LINE:
+                if sc.target in lines:
+                    continue
+                sc.target = line_map.get(sc.target, sc.target)
+            elif sc.target_kind == SCRIPT_TARGET_SECTOR:
+                if sc.target in sectors:
+                    continue
+                sc.target = sector_map.get(sc.target, sc.target)
+            kept.append(sc)
+        self.sm.scripts = kept
+
     def _drop(self, lines: set[int] | None = None, sides: set[int] | None = None,
               sectors: set[int] | None = None, verts: set[int] | None = None,
               prune_orphan_verts: bool = True, record: bool = True) -> None:
@@ -440,6 +477,8 @@ class SectorEditor:
             self._record()
 
         keep_lines = [ld for i, ld in enumerate(self.lines) if i not in lines]
+        line_map = {old: new for new, old in enumerate(
+            i for i in range(len(self.lines)) if i not in lines)}
         # a side survives only if a surviving line still points at it AND it
         # was not explicitly dropped
         used = {ld.front for ld in keep_lines}
@@ -485,6 +524,7 @@ class SectorEditor:
                                         len(self.sm.sectors) - 1))
         else:
             self.cur_sector = 0
+        self._retarget_scripts(lines, sectors, line_map, sector_map)
         self._after_mutate()
 
     def _polygon_alive(self, sid: int, skip: set[int]) -> bool:
@@ -2019,6 +2059,33 @@ class SectorEditor:
                 "span": run, "reach": reach,
                 "alive_before": alive_before}, []
 
+    # ── map scripts ───────────────────────────────────────────────────
+    def add_script(self, script: MapScript) -> str | None:
+        """Commit a fully authored script; return a validation reason or None.
+
+        Validation runs on a candidate list BEFORE any history is touched: an
+        incomplete or invalid draft must not leave a record for Ctrl+Z to undo.
+        """
+        idx = len(self.scripts)
+        old = self.sm.scripts
+        self.sm.scripts = old + [script]
+        errors = [e for e in self.sm.validate()
+                  if e.startswith(f"script {idx}:")]
+        self.sm.scripts = old
+        if errors:
+            return errors[0]
+        self._record()
+        self.scripts.append(script)
+        self._after_mutate()
+        return None
+
+    def delete_script(self, idx: int) -> None:
+        if not (0 <= idx < len(self.scripts)):
+            return
+        self._record()
+        self.scripts.pop(idx)
+        self._after_mutate()
+
     # ── thing operations ──────────────────────────────────────────────
     def add_thing(self, x: float, y: float, typ: str = "player1") -> int:
         x, y = self.snap(x, y)
@@ -2032,6 +2099,14 @@ class SectorEditor:
             return
         self._record()
         self.things.pop(idx)
+        kept: list[MapScript] = []
+        for sc in self.scripts:
+            if sc.action == SCRIPT_DELETE and sc.thing == idx:
+                continue
+            if sc.action == SCRIPT_DELETE and sc.thing > idx:
+                sc.thing -= 1
+            kept.append(sc)
+        self.sm.scripts = kept
         self._after_mutate()
 
     def move_thing(self, idx: int, x: float, y: float) -> None:
@@ -2061,7 +2136,7 @@ class SectorEditor:
         mapping = {
             "vertices": self.verts, "linedefs": self.lines,
             "sidedefs": self.sides, "sectors": self.sectors,
-            "things": self.things,
+            "things": self.things, "scripts": self.scripts,
         }
         order = list(ENTITY_KINDS)
         if not forward:

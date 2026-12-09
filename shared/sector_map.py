@@ -21,7 +21,32 @@ MAX_LINEDEFS = 16384
 MAX_SIDEDEFS = 32768
 MAX_SECTORS = 2048
 MAX_THINGS = 1024
+MAX_SCRIPTS = 256
 MAX_SECTOR_BYTES = 1_048_576
+
+# Map script vocabulary. One script = one condition + one action; the strings
+# are the on-disk values (see ``shared/text_map.py`` and ``shared/mt1.py``).
+SCRIPT_CROSS = "cross"
+SCRIPT_TARGET_LINE = "line"
+SCRIPT_TARGET_SECTOR = "sector"
+SCRIPT_SPAWN = "spawn"
+SCRIPT_DELETE = "delete"
+
+# Types a scenario may spawn. Mirror of the keys of ``server.game_data``
+# ``ENEMY_DB`` / ``ITEM_DB``; duplicated here because the shared model must
+# not import the server. ``smoke_map_scripts.py`` keeps the three in sync.
+SCRIPT_SPAWN_TYPES = frozenset((
+    # enemies (ENEMY_DB)
+    "soldier", "shotgunguy", "chaingunner", "imp", "spectre", "lost_soul",
+    "pain_elemental", "hell_knight", "revenant", "arachnotron", "archvile",
+    "cacodemon", "mancubus", "dog", "pinkie", "boss_baron", "boss_cyber",
+    "boss_spider", "healer", "artillery",
+    # items (ITEM_DB)
+    "med", "med_small", "heart", "amm", "amm_small",
+    "armor_green", "armor_blue", "berserk", "haste", "invuln",
+    "key_red", "key_yellow", "key_blue",
+    "wpn_0", "wpn_2", "wpn_3", "wpn_4", "wpn_5",
+))
 
 # Linedef flag: classic Doom "blocks players" bit (informational; one-sided
 # linedefs always block regardless of flags).
@@ -207,6 +232,26 @@ class Thing:
     z: float = 0.0
 
 
+@dataclass(slots=True)
+class MapScript:
+    """One authored condition/action pair attached to a sector map.
+
+    ``target`` is an index into ``linedefs`` or ``sectors`` (per
+    ``target_kind``); ``thing`` is an index into ``things`` for ``delete``.
+    ``obj_type``/``x``/``y`` describe a ``spawn``. Unused fields keep
+    harmless defaults so a partially authored draft is still serializable.
+    """
+
+    cond: str = SCRIPT_CROSS
+    target_kind: str = SCRIPT_TARGET_LINE
+    target: int = 0
+    action: str = SCRIPT_SPAWN
+    obj_type: str = ""
+    x: float = 0.0
+    y: float = 0.0
+    thing: int = -1
+
+
 def _dist2_point_seg(px: float, py: float, x1: float, y1: float,
                      x2: float, y2: float) -> float:
     dx = x2 - x1
@@ -270,12 +315,14 @@ class SectorMap:
         sidedefs: list[SideDef] | None = None,
         sectors: list[Sector] | None = None,
         things: list[Thing] | None = None,
+        scripts: list[MapScript] | None = None,
     ):
         self.verts: list[Vertex] = verts if verts is not None else []
         self.linedefs: list[LineDef] = linedefs if linedefs is not None else []
         self.sidedefs: list[SideDef] = sidedefs if sidedefs is not None else []
         self.sectors: list[Sector] = sectors if sectors is not None else []
         self.things: list[Thing] = things if things is not None else []
+        self.scripts: list[MapScript] = scripts if scripts is not None else []
         self._polys = None       # per-sector loops cache
         self._index = None       # spatial grid of blocking lines cache
         self._bsp = None         # BSP slices carried in an .mt1 file (if any)
@@ -303,6 +350,10 @@ class SectorMap:
             ],
             "things": [
                 [t.x, t.y, t.type, t.angle, t.z] for t in self.things
+            ],
+            "scripts": [
+                [s.cond, s.target_kind, s.target, s.action, s.obj_type,
+                 s.x, s.y, s.thing] for s in self.scripts
             ],
         }
 
@@ -339,9 +390,14 @@ class SectorMap:
                       float(t[4]))
                 for t in data["things"]
             ]
+            scripts = [
+                MapScript(str(s[0]), str(s[1]), int(s[2]), str(s[3]),
+                          str(s[4]), float(s[5]), float(s[6]), int(s[7]))
+                for s in data.get("scripts", [])
+            ]
         except (KeyError, IndexError, TypeError, ValueError) as exc:
             raise ValueError(f"sector map: malformed payload: {exc}") from exc
-        return SectorMap(verts, linedefs, sidedefs, sectors, things)
+        return SectorMap(verts, linedefs, sidedefs, sectors, things, scripts)
 
     def to_mt1(self, extra_lumps: dict[str, bytes] | None = None) -> bytes:
         """Serialize to an ``.mt1`` container (geometry + optional BSP lumps)."""
@@ -356,6 +412,11 @@ class SectorMap:
             [(t.x, t.y, t.type, t.angle, t.z) for t in self.things],
             [s.floating for s in self.sectors],
         )
+        if self.scripts:
+            lumps[mt1.L_SCRIPTS] = mt1.encode_scripts([
+                (s.cond, s.target_kind, s.target, s.action, s.obj_type,
+                 s.x, s.y, s.thing) for s in self.scripts
+            ])
         if extra_lumps:
             lumps.update(extra_lumps)
         return mt1.pack(lumps)
@@ -365,6 +426,8 @@ class SectorMap:
         """Build a model from decoded geometry + the optional ``SFLAGS``."""
         verts, linedefs, sidedefs, sectors, things = mt1.decode_geometry(lumps)
         flags = mt1.decode_sflags(lumps.get(mt1.L_SFLAGS), len(sectors))
+        scripts = [MapScript(*sc) for sc in
+                   mt1.decode_scripts(lumps.get(mt1.L_SCRIPTS))]
         return SectorMap(
             [Vertex(v[0], v[1]) for v in verts],
             [LineDef(*ld) for ld in linedefs],
@@ -374,6 +437,7 @@ class SectorMap:
                     light=s[4], special=s[5], tag=s[6], floating=flags[i])
              for i, s in enumerate(sectors)],
             [Thing(t[0], t[1], t[2], t[3], t[4]) for t in things],
+            scripts,
         )
 
     @staticmethod
@@ -461,6 +525,8 @@ class SectorMap:
             errs.append(f"too many sectors: {len(self.sectors)}")
         if len(self.things) > MAX_THINGS:
             errs.append(f"too many things: {len(self.things)}")
+        if len(self.scripts) > MAX_SCRIPTS:
+            errs.append(f"too many scripts: {len(self.scripts)}")
 
         n_verts = len(self.verts)
         n_sides = len(self.sidedefs)
@@ -622,6 +688,49 @@ class SectorMap:
             feet = self.floor_under(t.x, t.y)
             if self.support_at(t.x, t.y, feet, allow_platforms=False) is None:
                 errs.append(f"thing {i}: no floor with enough headroom")
+
+        # Map scripts: the condition and action vocabularies are closed, every
+        # index is an array index, and a spawn point must be a walkable spot on
+        # an ordinary floor (the same rule as a placed thing). A floating slab
+        # is a valid *target*, but never a spawn surface for a scenario.
+        for i, sc in enumerate(self.scripts):
+            if sc.cond != SCRIPT_CROSS:
+                errs.append(f"script {i}: unknown condition «{sc.cond}»")
+            if sc.target_kind == SCRIPT_TARGET_LINE:
+                if not 0 <= sc.target < len(self.linedefs):
+                    errs.append(
+                        f"script {i}: line target {sc.target} out of range")
+            elif sc.target_kind == SCRIPT_TARGET_SECTOR:
+                if not 0 <= sc.target < n_secs:
+                    errs.append(
+                        f"script {i}: sector target {sc.target} out of range")
+            else:
+                errs.append(
+                    f"script {i}: unknown target kind «{sc.target_kind}»")
+            if sc.action == SCRIPT_SPAWN:
+                if sc.obj_type not in SCRIPT_SPAWN_TYPES:
+                    errs.append(
+                        f"script {i}: unknown spawn type «{sc.obj_type}»")
+                if not (math.isfinite(sc.x) and math.isfinite(sc.y)):
+                    errs.append(f"script {i}: non-finite spawn point")
+                elif n_secs:
+                    containing = self.sectors_at(sc.x, sc.y)
+                    ordinary = [si for si in containing
+                                if not self.sectors[si].floating]
+                    if not ordinary:
+                        errs.append(
+                            f"script {i}: spawn point outside ordinary sector")
+                    elif self.support_at(sc.x, sc.y, self.floor_under(sc.x, sc.y),
+                                         allow_platforms=False) is None:
+                        errs.append(
+                            f"script {i}: spawn point has no floor with "
+                            f"enough headroom")
+            elif sc.action == SCRIPT_DELETE:
+                if not 0 <= sc.thing < len(self.things):
+                    errs.append(
+                        f"script {i}: thing {sc.thing} out of range")
+            else:
+                errs.append(f"script {i}: unknown action «{sc.action}»")
 
         return errs
 
@@ -1278,6 +1387,60 @@ class SectorMap:
             return None
         return float(best)
 
+    def support_below(self, x: float, y: float, feet_z: float,
+                      allow_platforms: bool = True) -> float | None:
+        """Highest surface at or below ``feet_z`` (landing query).
+
+        ``support_at`` answers "can an actor at this height stand here", so it
+        refuses a surface more than ``STEP_HEIGHT`` away.  A falling actor needs
+        the opposite question: which surface is under it right now, however far
+        down.  This is that query, and it is only used by the vertical physics
+        pass -- walking still goes through ``support_at`` and therefore still
+        refuses tall drops.
+
+        ``None`` means there is no surface under the point (void).
+        """
+        sids = self.sectors_at(x, y)
+        if not sids:
+            return None
+        supports: list[int] = []
+        ceilings: list[int] = []
+        for si in sids:
+            s = self.sectors[si]
+            ceilings.append(s.ceil_h)
+            if s.floating:
+                if allow_platforms:
+                    supports.append(s.floor_h)
+            else:
+                supports.append(s.floor_h)
+        best: int | None = None
+        for top in supports:
+            if top > feet_z + 1e-6:
+                continue
+            if best is None or top > best:
+                best = top
+        if best is None:
+            return None
+        above = [c for c in ceilings if c >= best]
+        if above and min(above) - best < ACTOR_HEIGHT:
+            return None
+        return float(best)
+
+    def ceiling_above(self, x: float, y: float, feet_z: float) -> float | None:
+        """Lowest ceiling at or above ``feet_z`` (jump clearance query).
+
+        A slab's ``ceil_h`` is its underside, so it is naturally the ceiling for
+        an actor jumping beneath it.  ``None`` means open sky (no sector above).
+        """
+        best: int | None = None
+        for si in self.sectors_at(x, y):
+            c = self.sectors[si].ceil_h
+            if c < feet_z - 1e-6:
+                continue
+            if best is None or c < best:
+                best = c
+        return None if best is None else float(best)
+
     def floor_under(self, x: float, y: float) -> int:
         """Floor of the nearest ordinary sector under the point.
 
@@ -1364,6 +1527,75 @@ class SectorMap:
         r2 = r * r
         for li in self._blocking_candidates(x, y, r):
             ld = self.linedefs[li]
+            x1, y1 = verts[ld.v1].x, verts[ld.v1].y
+            x2, y2 = verts[ld.v2].x, verts[ld.v2].y
+            if _dist2_point_seg(x, y, x1, y1, x2, y2) < r2:
+                return False
+        if extra_blocked:
+            for li in extra_blocked:
+                if not (0 <= li < len(self.linedefs)):
+                    continue
+                ld = self.linedefs[li]
+                if not (0 <= ld.v1 < len(verts) and 0 <= ld.v2 < len(verts)):
+                    continue
+                x1, y1 = verts[ld.v1].x, verts[ld.v1].y
+                x2, y2 = verts[ld.v2].x, verts[ld.v2].y
+                if _dist2_point_seg(x, y, x1, y1, x2, y2) < r2:
+                    return False
+        return True
+
+    def body_fits_at(self, x: float, y: float, feet_z: float,
+                     height: float) -> bool:
+        """True when an actor's vertical body fits the column at (x, y).
+
+        A walking actor only asks ``support_at`` -- "is there a surface within
+        a step" -- because it slides along floors.  A jumping actor occupies a
+        volume instead: its feet may be above a raised floor it is about to
+        land on, or its head below a slab it is passing under.  This is that
+        volume test.  A slab counts as solid between its underside (``ceil_h``)
+        and its top (``floor_h``); an ordinary sector is solid below its floor
+        and above its ceiling.  ``sectors_at`` returns every sector containing
+        the point, so a host room and the slab over it are both checked.
+        """
+        sids = self.sectors_at(x, y)
+        if not sids:
+            return False
+        head = feet_z + height
+        for si in sids:
+            s = self.sectors[si]
+            if s.floating:
+                if feet_z < s.floor_h - 1e-6 and head > s.ceil_h + 1e-6:
+                    return False
+            elif feet_z < s.floor_h - 1e-6 or head > s.ceil_h + 1e-6:
+                return False
+        return True
+
+    def can_move_air_px(self, x: float, y: float, r: float, feet_z: float,
+                        height: float,
+                        extra_blocked: set[int] | None = None) -> bool:
+        """Horizontal passability for an airborne actor with body ``height``.
+
+        Same circle test as ``can_move_px`` for walls, ``solid`` linedefs and
+        shut doors, but the floor-step half of ``line_blocks`` is replaced by
+        ``body_fits_at``: an actor in the air may cross a two-sided step it
+        could not walk up, as long as its whole body clears the destination
+        column.  Without this a jump could never reach a ledge taller than
+        ``STEP_HEIGHT``, which is the point of jumping.  Wall sliding, sight
+        and hitscans are untouched: only the airborne movement path calls it.
+        """
+        if not self.body_fits_at(x, y, feet_z, height):
+            return False
+        verts = self.verts
+        n_sides = len(self.sidedefs)
+        r2 = r * r
+        for li in self._blocking_candidates(x, y, r):
+            ld = self.linedefs[li]
+            # A well-formed two-sided, non-solid line is a candidate only
+            # because of the floor step; the body test above already answered
+            # that question for an airborne actor.
+            if (ld.back >= 0 and not (ld.flags & LINE_FLAG_SOLID)
+                    and 0 <= ld.front < n_sides and 0 <= ld.back < n_sides):
+                continue
             x1, y1 = verts[ld.v1].x, verts[ld.v1].y
             x2, y2 = verts[ld.v2].x, verts[ld.v2].y
             if _dist2_point_seg(x, y, x1, y1, x2, y2) < r2:

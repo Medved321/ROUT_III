@@ -12,7 +12,7 @@ from engine import constants as const
 from engine import game_state as gs
 from engine.framebuffer import depth_col
 from engine.viewport import (ensure_hud_fonts, fit_text, project_point, ui_px,
-                             ui_scale)
+                             ui_scale, pitch_shift)
 from engine.particles import draw_particles, draw_decals, draw_weather
 from engine.particles import update_particles, update_decals, update_weather
 from engine.map_utils import get_t
@@ -235,14 +235,19 @@ def _frame_blit_wall(frame, tex, tex_x, bx, bw, top, bot, br, rd=None):
     frame.blit_rgb(bx, top, bw, h, data)
 
 
-def _refresh_frame(frame, nc, rh):
-    """Draw the solid flats into the framebuffer (tile mode)."""
+def _refresh_frame(frame, nc, rh, hc=None):
+    """Draw the solid flats into the framebuffer (tile mode).
+
+    ``hc`` is the horizon row inside the view band (screen rows); ``None``
+    keeps it at half height.  The camera pitch moves that split, so looking up
+    genuinely shows more ceiling instead of a frozen two-tone background.
+    """
     iw, ih = frame.iw, frame.ih
-    top_h = rh // 2
-    bat, bbot = _frame_ys(0, top_h, rh, ih)
+    split = rh // 2 if hc is None else max(0, min(int(round(hc)), rh))
+    bat, bbot = _frame_ys(0, split, rh, ih)
     if bat < bbot:
         frame.fill_rect(0, bat, iw, bbot - bat, _FRAME_FLAT_TOP)
-    fat, fbot = _frame_ys(top_h, rh, rh, ih)
+    fat, fbot = _frame_ys(split, rh, rh, ih)
     if fat < fbot:
         frame.fill_rect(0, fat, iw, fbot - fat, _FRAME_FLAT_BOT)
 
@@ -550,9 +555,10 @@ def _enemy_floor_y(sh, ground_y=None):
     """
     if ground_y is not None:
         return min(int(ground_y), _RY + _RH)
+    shift = pitch_shift()
     if gs.sector_mode:
-        return min(_RY + _RH // 2 + sh // 2, _RY + _RH)
-    return min(_RY + _RH // 2 + int(CAM_Z * sh / TILE), _RY + _RH)
+        return min(int(_RY + _RH // 2 + shift + sh // 2), _RY + _RH)
+    return min(int(_RY + _RH // 2 + shift + CAM_Z * sh / TILE), _RY + _RH)
 
 
 def _enemy_view(e):
@@ -1066,9 +1072,12 @@ def render(vh=None, vy=None):
         NC = const.W // SCALE
         # Player eye height (DOOM standard: 41 units)
         pz = CAM_Z
-        # Internal framebuffer for this tier; ceiling/floor base bands.
+        # Internal framebuffer for this tier; ceiling/floor base bands.  The
+        # pitch shears the horizon, so the two bands split at the same moved
+        # row the walls below use.
+        shift = pitch_shift()
         frame = _ensure_frame()
-        _refresh_frame(frame, NC, _RH)
+        _refresh_frame(frame, NC, _RH, _RH // 2 + shift)
         iw_f = frame.iw
         ih_f = frame.ih
         # Player current sector
@@ -1091,7 +1100,7 @@ def render(vh=None, vy=None):
         # Helper: project world Z to screen Y
         def _z_to_sy(world_z, dist):
             if dist < 1: dist = 1
-            return int(_RY + _RH // 2 - (pz - world_z) * 750 / dist)
+            return int(_RY + _RH // 2 + shift - (pz - world_z) * 750 / dist)
 
         # Helper: get flat texture by name
         def _flat(tex_name):
@@ -1165,7 +1174,7 @@ def render(vh=None, vy=None):
             if gs.sector_grid and 0 <= cur_ty < len(gs.sector_grid) and 0 <= cur_tx < len(gs.sector_grid[0]):
                 hit_si = gs.sector_grid[cur_ty][cur_tx]
             wh = (TILE * 750) / (rd + 0.1)  # default (non-sector) height
-            draw_y = int(_RY + _RH//2 - wh//2 + (CAM_Z - TILE / 2) * 750 / (rd + 0.1))
+            draw_y = int(_RY + _RH//2 + shift - wh//2 + (CAM_Z - TILE / 2) * 750 / (rd + 0.1))
             if hit_si is not None and hit_si < len(gs.sectors) and not tile in ('F', 'E'):
                 sec = gs.sectors[hit_si]
                 fh = sec['floor_h']
@@ -1320,7 +1329,7 @@ def render(vh=None, vy=None):
             else:
                 sx = int((0.5 * (ang / (FOV / 2)) + 0.5) * const.W)
                 sh = int((TILE * 750) / (dst + 0.1))
-                spr_flr = _RY + _RH // 2 + int(CAM_Z * sh / TILE) - sh // 4
+                spr_flr = _RY + _RH // 2 + int(shift + CAM_Z * sh / TILE) - sh // 4
                 sh = min(sh, _RH * 2)
                 occ = dst
             # Pickups hover instead of lying on the floor line. The offset is
@@ -1512,7 +1521,7 @@ def render(vh=None, vy=None):
                     else:
                         sx = int((0.5 * (ang / (FOV / 2)) + 0.5) * const.W)
                         sh = int((TILE * 750) / (dst + 0.1))
-                        cy = _RY + _RH // 2 + sh // 4
+                        cy = _RY + _RH // 2 + int(shift) + sh // 4
                         occ = dst
                     sh = int(min(sh, _RH * 2))
                     cy = int(cy)
@@ -1545,7 +1554,7 @@ def render(vh=None, vy=None):
                 else:
                     sx2 = int((0.5 * (ang2 / (FOV / 2)) + 0.5) * const.W)
                     sh2 = int((TILE * 1000) / (dst2 + 0.1))
-                    bot_flr = _RY + _RH // 2 + sh2 // 4
+                    bot_flr = _RY + _RH // 2 + int(shift) + sh2 // 4
                     occ2 = dst2
                 sh2 = int(min(sh2, _RH * 2))
                 bot_flr = int(bot_flr)
@@ -1623,7 +1632,7 @@ def render(vh=None, vy=None):
             else:
                 sx2 = int((0.5 * (ang2 / (FOV / 2)) + 0.5) * const.W)
                 sh2 = int((TILE * 750) / (dst2 + 0.1))
-                plr_flr = _RY + _RH // 2 + sh2 // 4
+                plr_flr = _RY + _RH // 2 + int(shift) + sh2 // 4
                 occ2 = dst2
             # project_object() returns sh/ground_y as floats (world_h * FOCAL /
             # perp), but pygame.draw.line rejects a float width, and every width

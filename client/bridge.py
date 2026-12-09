@@ -250,6 +250,7 @@ class RenderBridge:
         keys: int = 0,
         use_hint: bool = False,
         player_z: float | None = None,
+        pitch: float = 0.0,
     ) -> None:
         # The animation clock runs on the frame period, not on snapshots, so a
         # 20 Hz snapshot stream still animates at the display rate.  Fed here
@@ -266,7 +267,10 @@ class RenderBridge:
         # sector floor exactly as before.  The value is authoritative: the
         # client never computes it, it only displays it.
         gs.player_z = None if player_z is None else float(player_z)
-        gs.pitch = 0.0
+        # Camera pitch (a y-shear of the horizon) is client-side view state with
+        # no wire format: the server neither knows nor needs to.  It is copied
+        # here, next to the yaw, so the engine never reads an input device.
+        gs.pitch = float(pitch)
         # Measured by the caller, not by the engine: a clock lives in the
         # client, and gs.fps is only the readout for the HUD.
         gs.fps = float(fps)

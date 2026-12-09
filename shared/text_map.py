@@ -50,8 +50,10 @@ from shared.sector_map import (
     DOOR_TEXTURE_BY_LOCK, DOOR_TEXTURE_NONE, KEY_LOCK_BY_ITEM, KEY_TYPES,
     MIN_PLATFORM_THICKNESS, PORTAL_EXIT_AUTO, PORTAL_EXIT_BACK,
     PORTAL_EXIT_BACK_FLAG, PORTAL_EXIT_FRONT, PORTAL_EXIT_FRONT_FLAG,
-    PORTAL_FLAG_ONE_WAY, SPECIAL_DOORS, SPECIAL_PORTAL,
-    LineDef, Sector, SectorMap, SideDef, Thing, Vertex,
+    PORTAL_FLAG_ONE_WAY, SCRIPT_CROSS, SCRIPT_DELETE, SCRIPT_SPAWN,
+    SCRIPT_SPAWN_TYPES, SCRIPT_TARGET_LINE, SCRIPT_TARGET_SECTOR,
+    SPECIAL_DOORS, SPECIAL_PORTAL,
+    LineDef, MapScript, Sector, SectorMap, SideDef, Thing, Vertex,
 )
 
 MTS_HEADER = "# формат: ROUT III .mts v1"
@@ -302,11 +304,37 @@ class _Thing:
         self.z = 0.0
 
 
+class _ScriptDraft:
+    """A ``СЦЕНАРИЙ`` record being parsed; indices resolve in ``_Builder``."""
+
+    __slots__ = ("line", "cond", "target_kind", "target", "action",
+                 "obj_type", "x", "y", "thing", "has_cond", "has_action")
+
+    def __init__(self, line: int):
+        self.line = line
+        self.cond = SCRIPT_CROSS
+        self.target_kind = SCRIPT_TARGET_LINE
+        self.target = 0
+        self.action = SCRIPT_SPAWN
+        self.obj_type = ""
+        self.x = 0.0
+        self.y = 0.0
+        self.thing = -1
+        self.has_cond = False
+        self.has_action = False
+
+    def script(self) -> MapScript:
+        return MapScript(self.cond, self.target_kind, self.target,
+                         self.action, self.obj_type, self.x, self.y,
+                         self.thing)
+
+
 class _Document:
     def __init__(self):
         self.rooms: list[_Room] = []
         self.walls: list[_Wall] = []
         self.things: list[_Thing] = []
+        self.scripts: list[_ScriptDraft] = []
         self.last_line = 0
 
 
@@ -326,7 +354,14 @@ _KEYWORDS = frozenset((
     "потол_текстура", "текстура_верх", "текстура_низ", "тег", "триггер",
     "направление", "высота", "сплошная", "замок", "парит",
     "однонаправленный", "выход",
+    "сценарий", "условие", "пересёк", "пересек", "линия", "сектор",
+    "действие", "заспавнить", "удалить", "вещь",
 ))
+
+
+def _script_word(tok: str) -> str:
+    """Case- and ё-insensitive comparison key for scenario commands."""
+    return tok.lower().replace("ё", "е")
 
 _KEY_COLOR_KNOWN = "красный, жёлтый, синий, нет"
 
@@ -423,6 +458,64 @@ def _parse_document(text: str) -> _Document:
             doc.things.append(current)
             continue
 
+        # Scenario commands are top level; each begins with СЦЕНАРИЙ and is
+        # followed by exactly one condition and one action. The draft keeps
+        # its starting line so an incomplete record can name it in an error.
+        words = [_script_word(a) for a in args]
+        if kw == "сценарий":
+            if args:
+                raise TextMapError(lineno, f"{what} не принимает значений")
+            draft = _ScriptDraft(lineno)
+            doc.scripts.append(draft)
+            current = draft
+            continue
+        active = doc.scripts[-1] if doc.scripts else None
+        if kw == "условие":
+            if active is None or current is not active:
+                raise TextMapError(lineno, f"{what} без СЦЕНАРИЯ")
+            if active.has_cond:
+                raise TextMapError(lineno, f"{what}: условие уже задано")
+            if (len(words) != 3 or words[0] != "пересек"
+                    or words[1] not in ("линия", "сектор")):
+                raise TextMapError(
+                    lineno, f"{what} требует "
+                            f"«ПЕРЕСЁК ЛИНИЯ N» или «ПЕРЕСЁК СЕКТОР N»")
+            label = "линии" if words[1] == "линия" else "сектора"
+            active.cond = SCRIPT_CROSS
+            active.target_kind = (SCRIPT_TARGET_LINE if words[1] == "линия"
+                                  else SCRIPT_TARGET_SECTOR)
+            active.target = _int(args[2], lineno, what, 0, MAX_TAG, label)
+            active.has_cond = True
+            continue
+        if kw == "действие":
+            if active is None or current is not active:
+                raise TextMapError(lineno, f"{what} без СЦЕНАРИЯ")
+            if active.has_action:
+                raise TextMapError(lineno, f"{what}: действие уже задано")
+            if words and words[0] == "заспавнить":
+                if len(words) != 4:
+                    raise TextMapError(
+                        lineno, f"{what} требует «ЗАСПАВНИТЬ ТИП x y»")
+                name = ENEMY_TYPES.get(args[1].lower(),
+                                       THING_TYPES.get(args[1].lower(), args[1]))
+                if name not in SCRIPT_SPAWN_TYPES:
+                    raise TextMapError(
+                        lineno, f"{what}: тип «{args[1]}» нельзя заспавнить "
+                                f"(доступно: {', '.join(sorted(SCRIPT_SPAWN_TYPES))})")
+                active.action = SCRIPT_SPAWN
+                active.obj_type = name
+                active.x = _coord(args[2], lineno, what)
+                active.y = _coord(args[3], lineno, what)
+                active.has_action = True
+                continue
+            if len(words) == 3 and words[0] == "удалить" and words[1] == "вещь":
+                active.action = SCRIPT_DELETE
+                active.thing = _int(args[2], lineno, what, 0, MAX_TAG, "вещи")
+                active.has_action = True
+                continue
+            raise TextMapError(
+                lineno, f"{what} требует «ЗАСПАВНИТЬ ТИП x y» или "
+                        f"«УДАЛИТЬ ВЕЩЬ N»")
         if kw not in _KEYWORDS:
             raise TextMapError(lineno, f"неизвестная команда «{parts[0]}»")
 
@@ -435,6 +528,13 @@ def _parse_document(text: str) -> _Document:
             _wall_param(current, kw, args, lineno, what)
         else:
             _thing_param(current, kw, args, lineno, what)
+    for draft in doc.scripts:
+        if not draft.has_cond:
+            raise TextMapError(draft.line,
+                               "сценарий: нет условия «ПЕРЕСЁК»")
+        if not draft.has_action:
+            raise TextMapError(draft.line,
+                               "сценарий: нет действия")
     _check_floating_rooms(doc)
     if not doc.rooms and not doc.walls:
         raise TextMapError(max(doc.last_line, 1), "в файле нет ни одной КОМНАТЫ")
@@ -677,6 +777,7 @@ class _Builder:
         for thing in doc.things:
             self.sm.things.append(Thing(thing.x, thing.y, thing.type,
                                         angle=thing.angle, z=thing.z))
+        self.sm.scripts = [draft.script() for draft in doc.scripts]
         self.sm.invalidate()
         return self.sm
 
@@ -1265,6 +1366,16 @@ def render(sm: SectorMap) -> str:
 
     for t in sm.things:
         out.extend(_thing_lines(t))
+    for sc in sm.scripts:
+        out.append("СЦЕНАРИЙ")
+        kind = ("ЛИНИЯ" if sc.target_kind == SCRIPT_TARGET_LINE
+                else "СЕКТОР")
+        out.append(f"УСЛОВИЕ ПЕРЕСЁК {kind} {sc.target}")
+        if sc.action == SCRIPT_SPAWN:
+            out.append(f"ДЕЙСТВИЕ ЗАСПАВНИТЬ {sc.obj_type} "
+                       f"{_fmt(sc.x)} {_fmt(sc.y)}")
+        else:
+            out.append(f"ДЕЙСТВИЕ УДАЛИТЬ ВЕЩЬ {sc.thing}")
     return "\n".join(out).rstrip("\n") + "\n"
 
 
