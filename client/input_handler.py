@@ -182,6 +182,7 @@ class InputHandler:
         self.move_x = 0
         self.move_y = 0
         self.rotate_delta = 0.0
+        self.pitch_delta = 0.0
         self.shoot = False
         self.shoot_pressed = False
         self.dash = False
@@ -208,8 +209,11 @@ class InputHandler:
             # Re-assert the grab every frame so it survives focus changes.
             pygame.event.set_grab(True)
             pygame.mouse.set_visible(False)
-            dx, _dy = pygame.mouse.get_rel()
+            dx, dy = pygame.mouse.get_rel()
             self.rotate_delta = dx * self.mouse_sensitivity
+            # Screen y grows downwards: pushing the mouse up (negative dy) is
+            # looking up, which is positive pitch.
+            self.pitch_delta = -dy * self.mouse_sensitivity
         elif not tractor:
             # Mouse released: drop relative motion so the camera does not
             # lurch when it is grabbed again.
@@ -344,6 +348,7 @@ class InputHandler:
         if dt > 0.0:
             dt = min(dt, MAX_TURN_DT)
             self.rotate_delta = touch.look_x * self.touch_look_speed * dt
+            self.pitch_delta = touch.look_y * self.touch_look_speed * dt
 
         if touch.fire:
             self.shoot = True
@@ -382,6 +387,7 @@ class InputHandler:
         self.move_x = 0
         self.move_y = 0
         self.rotate_delta = 0.0
+        self.pitch_delta = 0.0
         self.shoot = False
         self.shoot_pressed = False
         self.dash = False
@@ -412,6 +418,15 @@ class InputHandler:
         # steering to a stop instead of snapping it (and thus never overshoots).
         self._turn += (target - self._turn) * min(1.0, self.turn_accel * dt)
         self.rotate_delta = self._turn * dt
+        # Up/Down look.  No ramp here: a pitch glance is quick and the keyboard
+        # has no "camera drag" feel to preserve; the constant rate is the point.
+        pitch = 0.0
+        if keys[pygame.K_UP]:
+            pitch += KEYBOARD_PITCH_SPEED
+        if keys[pygame.K_DOWN]:
+            pitch -= KEYBOARD_PITCH_SPEED
+        if pitch:
+            self.pitch_delta = pitch * dt
 
     def lock_mouse(self) -> None:
         """Grab the pointer. A no-op in tractor/touch mode, which keep it."""

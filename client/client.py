@@ -29,7 +29,7 @@ from client.settings import (
 from client.settings_screen import SettingsScreen
 from client.pause_screen import PauseScreen
 from client.end_screen import EndScreen
-from engine.constants import WPN, INPUT_SEND_INTERVAL
+from engine.constants import WPN, INPUT_SEND_INTERVAL, PITCH_CLAMP
 from client.performance import AdaptiveQuality, input_send_loop
 from client.mobile import UPDATER_ENABLED
 from client.updater import (
@@ -134,6 +134,10 @@ class GameClient:
         # a tile map, where the world is flat by construction.
         self.local_z: float | None = None
         self.local_angle: float = 0.0
+        # Camera pitch (a horizon shear, not a true rotation): purely local view
+        # state, like ``local_angle``.  Positive looks up.  Clamped where it is
+        # changed, and it never rides in PLAYER_INPUT.
+        self.local_pitch: float = 0.0
         self.local_health: int = 200
         self.local_weapon: int = 1
         self.local_ammo: dict = {'pstl': 200, 'shl': 40, 'slg': 100, 'rck': 10, 'BFG': 5}
@@ -748,6 +752,8 @@ class GameClient:
         # A tile world is flat: no support height, so the camera and sprites
         # keep the old sector-floor path even if the previous party had one.
         self.local_z = None
+        # Every party starts looking level, whatever the previous one ended at.
+        self.local_pitch = 0.0
         if self.network.map_format == MAP_FORMAT_SECTOR:
             self.game_map = None
             self.sector_map = SectorMap.from_bytes(self.network.map_data)
@@ -1150,6 +1156,7 @@ class GameClient:
         self.bridge = None
         self.game_map = None
         self.local_z = None
+        self.local_pitch = 0.0
         self.other_players = []
         self.enemies = []
         self.bullets = []
@@ -1357,6 +1364,14 @@ class GameClient:
         self.local_angle = normalize_angle(
             self.local_angle + self.input_handler.rotate_delta
         )
+        # Pitch is local view state, so it is applied the same way, but it is
+        # clamped: past the limit the world would shear into a smear, and there
+        # is no geometry behind the camera to show anyway.
+        if self.input_handler.pitch_delta:
+            self.local_pitch = max(
+                -PITCH_CLAMP,
+                min(PITCH_CLAMP, self.local_pitch + self.input_handler.pitch_delta),
+            )
 
         # Fire tempo uses the shared tick cooldown (converted to seconds) plus
         # one tick of slack, so the client never fires faster than the server
@@ -1627,6 +1642,7 @@ class GameClient:
             use_hint=(self.local_use_reason == USE_REASON_LOCKED
                       and time.monotonic() < self._use_hint_until),
             player_z=self.local_z,
+            pitch=self.local_pitch,
         )
         self.bridge.render()
         # The overlay is drawn on the window surface after the world and the
