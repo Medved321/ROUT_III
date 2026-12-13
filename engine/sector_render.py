@@ -126,9 +126,18 @@ class SectorScene:
 
     def __init__(self, sm) -> None:
         self.sm = sm
-        verts = sm.verts
-        lds = sm.linedefs
-        sd = sm.sidedefs
+        self.rebuild_from_map()
+
+    def rebuild_from_map(self) -> None:
+        """Re-scan the owning SectorMap's geometry into the cached lists.
+
+        Called after runtime geometry changes (script-spawned walls) so the
+        wall path draws the new segments without rebuilding the whole scene
+        object on the client.
+        """
+        verts = self.sm.verts
+        lds = self.sm.linedefs
+        sd = self.sm.sidedefs
         n = len(lds)
         self.n_lines = n
         self.x1 = [verts[ld.v1].x for ld in lds]
@@ -175,27 +184,27 @@ class SectorScene:
         # frame by the client bridge from the world snapshot; the scene itself
         # never mutates the map (design D2/D8).  A linedef absent from the
         # dict reads as shut (``progress == 0``), which is the safe default.
-        door_lister = getattr(sm, 'door_linedefs', None)
+        door_lister = getattr(self.sm, 'door_linedefs', None)
         self.door_lines = set(door_lister()) if door_lister else set()
         self.door_progress: dict[int, float] = {}
         # Linear portals (``special == SPECIAL_PORTAL``): symmetric pairs of
         # lines of any sidedness.  Built once per scene, not per seg or per
         # frame; an asymmetric/degenerate link is absent here and stays a wall.
-        portal_lister = getattr(sm, 'portal_pairs', None)
+        portal_lister = getattr(self.sm, 'portal_pairs', None)
         self.portal_pairs: dict[int, int] = portal_lister() if portal_lister else {}
         self.portal_lines = set(self.portal_pairs)
-        self.floor_h = [s.floor_h for s in sm.sectors]
-        self.ceil_h = [s.ceil_h for s in sm.sectors]
-        self.light = [s.light for s in sm.sectors]
-        self.floor_tex = [s.floor_tex for s in sm.sectors]
-        self.ceil_tex = [s.ceil_tex for s in sm.sectors]
+        self.floor_h = [s.floor_h for s in self.sm.sectors]
+        self.ceil_h = [s.ceil_h for s in self.sm.sectors]
+        self.light = [s.light for s in self.sm.sectors]
+        self.floor_tex = [s.floor_tex for s in self.sm.sectors]
+        self.ceil_tex = [s.ceil_tex for s in self.sm.sectors]
         # Floating slabs (change ``floating-sector-platforms``, task 4.1).  A
         # plate is not part of the BSP world: its borders never split the tree
         # (``engine/bsp.py: _floating_lines``) and never draw a band here
         # (``_seg_wall_bands`` skips them), so the host's floor and ceiling
         # keep spanning the footprint underneath.  The plate itself is painted
         # on top by ``engine/platform_render.py``.
-        self.floating = [bool(getattr(s, "floating", False)) for s in sm.sectors]
+        self.floating = [bool(getattr(s, "floating", False)) for s in self.sm.sectors]
         self.has_floating = any(self.floating)
         self.floating_ids = [i for i, f in enumerate(self.floating) if f]
         self.floating_line = [self._line_borders_slab(i) for i in range(n)]

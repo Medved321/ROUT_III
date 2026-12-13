@@ -31,6 +31,7 @@ SCRIPT_TARGET_LINE = "line"
 SCRIPT_TARGET_SECTOR = "sector"
 SCRIPT_SPAWN = "spawn"
 SCRIPT_DELETE = "delete"
+SCRIPT_SPAWN_WALL = "spawn_wall"
 
 # Types a scenario may spawn. Mirror of the keys of ``server.game_data``
 # ``ENEMY_DB`` / ``ITEM_DB``; duplicated here because the shared model must
@@ -147,6 +148,9 @@ class LineDef:
     tag: int = 0
     front: int = -1
     back: int = -1
+    # runtime-only: index of the script that spawned this linedef (spawn_wall),
+    # -1 for authored geometry. Not serialized to .mt1/.mts.
+    origin_script: int = -1
 
     @property
     def two_sided(self) -> bool:
@@ -250,6 +254,10 @@ class MapScript:
     x: float = 0.0
     y: float = 0.0
     thing: int = -1
+    # spawn_wall: world endpoints of the one-sided wall segment (x2/y2 are
+    # only meaningful when action == SCRIPT_SPAWN_WALL).
+    x2: float = 0.0
+    y2: float = 0.0
 
 
 def _dist2_point_seg(px: float, py: float, x1: float, y1: float,
@@ -415,7 +423,7 @@ class SectorMap:
         if self.scripts:
             lumps[mt1.L_SCRIPTS] = mt1.encode_scripts([
                 (s.cond, s.target_kind, s.target, s.action, s.obj_type,
-                 s.x, s.y, s.thing) for s in self.scripts
+                 s.x, s.y, s.thing, s.x2, s.y2) for s in self.scripts
             ])
         if extra_lumps:
             lumps.update(extra_lumps)
@@ -729,6 +737,28 @@ class SectorMap:
                 if not 0 <= sc.thing < len(self.things):
                     errs.append(
                         f"script {i}: thing {sc.thing} out of range")
+            elif sc.action == SCRIPT_SPAWN_WALL:
+                if not (math.isfinite(sc.x) and math.isfinite(sc.y)
+                        and math.isfinite(sc.x2) and math.isfinite(sc.y2)):
+                    errs.append(f"script {i}: wall has non-finite endpoints")
+                elif (sc.x, sc.y) == (sc.x2, sc.y2):
+                    errs.append(f"script {i}: wall has zero length")
+                elif n_secs:
+                    # both ends must sit on an ordinary sector floor
+                    for ex, ey in ((sc.x, sc.y), (sc.x2, sc.y2)):
+                        containing = self.sectors_at(ex, ey)
+                        ordinary = [si for si in containing
+                                    if not self.sectors[si].floating]
+                        if not ordinary:
+                            errs.append(
+                                f"script {i}: wall end ({ex:g},{ey:g}) "
+                                f"outside ordinary sector")
+                            break
+                        if self.floor_under(ex, ey) is None:
+                            errs.append(
+                                f"script {i}: wall end ({ex:g},{ey:g}) "
+                                f"has no floor")
+                            break
             else:
                 errs.append(f"script {i}: unknown action «{sc.action}»")
 
@@ -742,6 +772,99 @@ class SectorMap:
         self._bsp = None   # stored BSP slices are stale once geometry changed
         self._blocking = None  # passability depends on flags and floor heights
         self._reject = None    # REJECT is built from geometry + blocking set
+
+    def spawn_script_wall(self, sc: dict) -> int | None:
+        """Insert a one-sided wall segment authored by a ``spawn_wall`` script.
+
+        Returns the new linedef index, or ``None`` when the wall is degenerate
+        or has no host sector (a wall must sit on an ordinary sector floor).
+        The linedef carries ``origin_script`` so a later script edit can find
+        the walls a script owns; it is runtime-only and never serialized.
+        """
+        x1, y1 = sc['x'], sc['y']
+        x2, y2 = sc.get('x2', 0.0), sc.get('y2', 0.0)
+        if (x1, y1) == (x2, y2):
+            return None
+        mid_x, mid_y = (x1 + x2) * 0.5, (y1 + y2) * 0.5
+        host = self.find_sector_at(mid_x, mid_y)
+        if host is None or host < 0:
+            return None
+        if 0 <= host < len(self.sectors) and self.sectors[host].floating:
+            return None
+        front = len(self.sidedefs)
+        self.sidedefs.append(SideDef(upper='', mid='wall', lower='',
+                                     x_off=0, y_off=0, sector=host))
+        v1, v2 = len(self.verts), len(self.verts) + 1
+        self.verts.append(Vertex(x1, y1))
+        self.verts.append(Vertex(x2, y2))
+        ld = LineDef(v1=v1, v2=v2, front=front, back=-1,
+                     origin_script=sc.get('script_index', -1))
+        self.linedefs.append(ld)
+        self.invalidate()
+        return len(self.linedefs) - 1
+
+    def remove_script_walls(self, script_index: int) -> int:
+        """Deactivate every wall spawned by ``script_index`` (both sides
+        cleared). Returns how many walls were removed."""
+        count = 0
+        for ld in self.linedefs:
+            if getattr(ld, 'origin_script', -1) == script_index:
+                ld.front = ld.back = -1
+                count += 1
+        if count:
+            self.invalidate()
+        return count
+
+    @staticmethod
+    def script_frame(frame: tuple, x: float, y: float) -> int:
+        """Signed side of a line frame: +1 normal side, -1 other, 0 on it."""
+        ax, ay, _tx, _ty, nx, ny, _length = frame
+        d = (x - ax) * nx + (y - ay) * ny
+        if d > 1e-9:
+            return 1
+        if d < -1e-9:
+            return -1
+        return 0
+
+    @staticmethod
+    def script_crossed(frame: tuple, moves: list[tuple],
+                       prev_side: list[int] | dict[int, int],
+                       idx: int) -> bool:
+        """One shared crossing rule for line-target scripts (swept test).
+
+        The swept sub-steps in ``moves`` catch a dash that would otherwise
+        jump over the line; a sign change only counts when the movement
+        segment actually meets the authored segment (``u`` in [0, length]).
+        ``prev_side`` pins a step that starts exactly on the line to the
+        side the actor was on last tick.  Portal crossings are a server
+        concern (they live in the party state, not the map) and stay in
+        ``server/game_world.py``.  Returns True once; the caller owns the
+        fired-set and the side bookkeeping.
+        """
+        ax, ay, tx, ty, _nx, _ny, length = frame
+        if isinstance(prev_side, dict):
+            side0 = prev_side.get(idx, 0)
+        else:
+            side0 = prev_side[idx] if 0 <= idx < len(prev_side) else 0
+        for x0, y0, x1, y1 in moves:
+            s0 = SectorMap.script_frame(frame, x0, y0)
+            s1 = SectorMap.script_frame(frame, x1, y1)
+            if s0 == 0:
+                s0 = side0
+            if s1 == 0 or s0 == 0 or s0 == s1:
+                continue
+            den = s0 - s1
+            if abs(den) <= 1e-12:
+                continue
+            f = s0 / den
+            if f < 0.0 or f > 1.0:
+                continue
+            hx = x0 + (x1 - x0) * f
+            hy = y0 + (y1 - y0) * f
+            u = ((hx - ax) * tx + (hy - ay) * ty) / length
+            if 0.0 <= u <= 1.0:
+                return True
+        return False
 
     def _ensure_blocking(self) -> list[bool]:
         """Precomputed per-linedef passability for the hot collision paths.
@@ -773,6 +896,10 @@ class SectorMap:
         if extra_blocked and li in extra_blocked:
             return True
         ld = self.linedefs[li]
+        # A script-spawned wall whose author later removed it (both sides
+        # cleared) is not geometry: it blocks nothing and renders nothing.
+        if ld.front < 0 and ld.back < 0:
+            return False
         n_sides = len(self.sidedefs)
         n_secs = len(self.sectors)
         # An ordinary<->floating border is not a wall: whether an actor fits

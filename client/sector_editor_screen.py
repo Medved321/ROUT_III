@@ -116,6 +116,7 @@ SCRIPT_BUTTON_LABELS = {
     "sc_sector": "Сектор",
     "sc_add_spawn": "+ заспавнить",
     "sc_add_delete": "+ удалить",
+    "sc_add_wall": "+ заспавнить стену",
     "sc_type_prev": "< тип",
     "sc_type_next": "тип >",
     "sc_pick": "Цель",
@@ -125,7 +126,7 @@ SCRIPT_BUTTON_LABELS = {
 }
 SCRIPT_BUTTON_ROWS = (
     ("sc_add_cond", "sc_line", "sc_sector"),
-    ("sc_add_spawn", "sc_add_delete"),
+    ("sc_add_spawn", "sc_add_delete", "sc_add_wall"),
     ("sc_type_prev", "sc_type_next"),
     ("sc_pick", "sc_point", "sc_del", "sc_close"),
 )
@@ -196,7 +197,12 @@ class SectorEditorScreen:
         self._script_sel: int | None = None
         self._script_type_i = 0
         self._script_point_ready = False
+        self._script_wall_step = 0  # 0 → first endpoint, 1 → second endpoint
         self._script_types = self._spawn_type_list()
+        # drag state: while the title band is held the whole box follows the
+        # mouse (canvas coordinates); the geometry is recomputed every frame.
+        self._script_drag: tuple[float, float] | None = None   # (box_x, box_y) at MOUSEBUTTONDOWN
+        self._script_drag_mouse: tuple[float, float] | None = None  # mouse at that moment
         self._script_ghost_cache: dict[tuple, pygame.Surface] = {}
 
         self.zoom = 0.35
@@ -274,6 +280,10 @@ class SectorEditorScreen:
         from a previous frame or reconstructed from hard-coded offsets in the
         click handler. The box lives inside the canvas and stops above the
         status band, so neither the toolbar nor the status line is covered.
+
+        The box is movable: ``self._script_box`` holds the top-left chosen by
+        a drag (initial: centred in the canvas).  All child rects are derived
+        from it here, so drawing and hit-testing can never disagree.
         """
         canvas = self.canvas
         pad = SCRIPT_DIALOG_PAD
@@ -281,8 +291,15 @@ class SectorEditorScreen:
         w = min(SCRIPT_DIALOG_MAX_W,
                 max(SCRIPT_DIALOG_MIN_W, canvas.width - 2 * pad - 8))
         h = min(SCRIPT_DIALOG_MAX_H, max(SCRIPT_DIALOG_MIN_H, avail_h))
-        box = pygame.Rect(canvas.x + (canvas.width - w) // 2,
-                          canvas.y + pad, w, h)
+        box_x = getattr(self, '_script_box_x', None)
+        box_y = getattr(self, '_script_box_y', None)
+        if box_x is None or box_y is None:
+            box_x = canvas.x + (canvas.width - w) // 2
+            box_y = canvas.y + pad
+        # never leave the canvas; keep it above the status band
+        box_x = max(canvas.x, min(box_x, canvas.right - w))
+        box_y = max(canvas.y, min(box_y, self._status_rect().y - h - 2))
+        box = pygame.Rect(box_x, box_y, w, h)
         if box.bottom > self._status_rect().y - 2:
             box.height = max(SCRIPT_DIALOG_MIN_H,
                              self._status_rect().y - 2 - box.y)
@@ -316,7 +333,8 @@ class SectorEditorScreen:
         preview = pygame.Rect(box.x + pad, y + 2,
                               box.w - 2 * pad, max(14, self.tiny_font.get_height() + 2))
         return {"box": box, "list_box": list_box, "list_rows": list_rects,
-                "buttons": buttons, "preview": preview}
+                "buttons": buttons, "preview": preview,
+                "title": pygame.Rect(box.x, box.y, box.w, SCRIPT_DIALOG_TITLE_H)}
 
     def _status_rect(self) -> pygame.Rect:
         """Status band on the strip between the canvas and the toolbar."""
@@ -758,6 +776,13 @@ class SectorEditorScreen:
                         self._script_sel = hit_row
                         self.status = self._script_status()
                         continue
+                    # title band drag: only the band moves the window, the
+                    # body below it keeps working (buttons/rows still hit)
+                    if geo["title"].collidepoint(event.pos):
+                        self._script_drag = (geo["box"].x, geo["box"].y)
+                        self._script_drag_mouse = (float(event.pos[0]),
+                                                   float(event.pos[1]))
+                        continue
                     if geo["box"].collidepoint(event.pos):
                         continue
                 # the open dropdown overlays the canvas, so it is hit-tested
@@ -787,7 +812,13 @@ class SectorEditorScreen:
             elif event.type == pygame.MOUSEMOTION:
                 if event.pos is not None:
                     self._last_mouse_canvas = (float(event.pos[0]), float(event.pos[1]))
-                if self._pan:
+                if self._script_drag is not None and self._script_drag_mouse is not None and event.pos is not None:
+                    dx = event.pos[0] - self._script_drag_mouse[0]
+                    dy = event.pos[1] - self._script_drag_mouse[1]
+                    self._script_box_x = self._script_drag[0] + dx
+                    self._script_box_y = self._script_drag[1] + dy
+                    self._dirty()
+                elif self._pan:
                     w = self._to_world(*event.pos)
                     self.cam = (self.cam[0] - (w[0] - self._pre[0]),
                                 self.cam[1] - (w[1] - self._pre[1]))
@@ -810,6 +841,8 @@ class SectorEditorScreen:
                     self._last_mouse_canvas = (float(pos[0]), float(pos[1]))
                 self._pan = False
                 self._drag_v = None
+                self._script_drag = None
+                self._script_drag_mouse = None
             elif event.type == pygame.MOUSEWHEEL:
                 pos = getattr(event, 'pos', None) or self._last_mouse_canvas
                 if pos is not None and self._palette_area.collidepoint(pos):
@@ -925,11 +958,21 @@ class SectorEditorScreen:
             point = f"@{self._fmt_num(sc.x)},{self._fmt_num(sc.y)}" \
                 if self._script_point_ready else "точка не выбрана"
             action = f"спавн {sc.obj_type or '?'} {point}"
+        elif sc.action == SCRIPT_SPAWN_WALL:
+            if self._script_wall_step >= 1:
+                p1 = f"@{self._fmt_num(sc.x)},{self._fmt_num(sc.y)}"
+            else:
+                p1 = "первая точка не выбрана"
+            if self._script_point_ready:
+                p2 = f"-> @{self._fmt_num(sc.x2)},{self._fmt_num(sc.y2)}"
+            else:
+                p2 = "-> вторая точка не выбрана"
+            action = f"стена {p1} {p2}"
         else:
             action = (f"удалить вещь {sc.thing}"
                       if sc.thing >= 0 else "вещь не выбрана")
         mode = f" (клик: {self._script_pick})" if self._script_pick else ""
-        return f"{base} — пересёк {target} → {action}{mode}"
+        return f"{base} — пересёк {target} -> {action}{mode}"
 
     @staticmethod
     def _fmt_num(value: float) -> str:
@@ -945,6 +988,7 @@ class SectorEditorScreen:
         self._script_draft.action = SCRIPT_SPAWN
         self._script_draft.obj_type = name
         self._script_point_ready = False
+        self._script_wall_step = 0  # 0 → first endpoint, 1 → second endpoint
         self.status = f"Сценарий: тип {name}; выберите точку на карте"
 
     def _script_button(self, key: str) -> None:
@@ -988,6 +1032,7 @@ class SectorEditorScreen:
                 self._script_draft = MapScript(target=-1)
             self._script_draft.action = SCRIPT_SPAWN
             self._script_point_ready = False
+            self._script_wall_step = 0
             if self._script_draft.obj_type not in SCRIPT_SPAWN_TYPES:
                 self._script_set_type(self._script_type_i)
             if not self._script_draft.obj_type:
@@ -996,12 +1041,24 @@ class SectorEditorScreen:
             self._script_pick = "point"
             self.status = self._script_status()
             return
+        if key == "sc_add_wall":
+            if self._script_draft is None:
+                self._script_draft = MapScript(target=-1)
+            self._script_draft.action = SCRIPT_SPAWN_WALL
+            self._script_draft.x = self._script_draft.y = 0.0
+            self._script_draft.x2 = self._script_draft.y2 = 0.0
+            self._script_point_ready = False
+            self._script_wall_step = 0
+            self._script_pick = "wall"
+            self.status = self._script_status()
+            return
         if key == "sc_add_delete":
             if self._script_draft is None:
                 self._script_draft = MapScript(target=-1)
             self._script_draft.action = SCRIPT_DELETE
             self._script_draft.thing = -1
             self._script_point_ready = False
+            self._script_wall_step = 0
             self._script_pick = "point"
             self.status = self._script_status()
             return
@@ -1030,6 +1087,17 @@ class SectorEditorScreen:
             if sc.obj_type not in SCRIPT_SPAWN_TYPES:
                 self.status = f"Сценарий: тип «{sc.obj_type}» нельзя заспавнить"
                 return
+        elif sc.action == SCRIPT_SPAWN_WALL:
+            if not self._script_point_ready or self._script_wall_step < 2:
+                self.status = "Сценарий: обе точки стены не выбраны"
+                return
+            if not (math.isfinite(sc.x) and math.isfinite(sc.y)
+                    and math.isfinite(sc.x2) and math.isfinite(sc.y2)):
+                self.status = "Сценарий: стена с нечисловыми концами"
+                return
+            if (sc.x, sc.y) == (sc.x2, sc.y2):
+                self.status = "Сценарий: стена нулевой длины"
+                return
         elif sc.action == SCRIPT_DELETE and sc.thing < 0:
             self.status = "Сценарий: вещь для удаления не выбрана"
             return
@@ -1041,6 +1109,7 @@ class SectorEditorScreen:
         self._script_draft = None
         self._script_pick = None
         self._script_point_ready = False
+        self._script_wall_step = 0  # 0 → first endpoint, 1 → second endpoint
         self._script_sel = len(self.editor.scripts) - 1
         self._dirty()
 
@@ -1075,6 +1144,16 @@ class SectorEditorScreen:
                 self.status = "Сценарий: кликните по вещи"
                 return True
             sc.thing = ti
+        elif self._script_pick == "wall":
+            if self._script_wall_step == 0:
+                sc.x, sc.y = self.editor.snap(wx, wy)
+                self._script_wall_step = 1
+                self._script_point_ready = False
+                self.status = self._script_status()
+                return True
+            sc.x2, sc.y2 = self.editor.snap(wx, wy)
+            self._script_point_ready = True
+            self._script_wall_step = 2
         else:
             sc.x, sc.y = self.editor.snap(wx, wy)
         self._script_point_ready = True
@@ -1647,6 +1726,12 @@ class SectorEditorScreen:
         box = geo["box"]
         pygame.draw.rect(surface, (22, 25, 37), box, border_radius=6)
         pygame.draw.rect(surface, CYAN, box, 1, border_radius=6)
+        # draggable title band: a filled strip the cursor can grab; the rest of
+        # the box keeps working (buttons/rows are hit-tested before the band)
+        title_band = geo["title"]
+        pygame.draw.rect(surface, (28, 32, 46), title_band, border_radius=6)
+        pygame.draw.line(surface, MUTED, (title_band.x + 8, title_band.centery),
+                         (title_band.right - 8, title_band.centery), 1)
         title = self.tiny_font.render("СЦЕНАРИИ", True, CYAN)
         surface.blit(title, (box.x + SCRIPT_DIALOG_PAD, box.y + 3))
         pygame.draw.rect(surface, (34, 38, 54), geo["list_box"])
@@ -1661,7 +1746,7 @@ class SectorEditorScreen:
                 action = f"{sc.obj_type} @{self._fmt_num(sc.x)},{self._fmt_num(sc.y)}"
             else:
                 action = f"- вещь {sc.thing}"
-            row = f"{idx}: пересёк {kind}{sc.target} → {action}"
+            row = f"{idx}: пересёк {kind}{sc.target} -> {action}"
             surface.blit(self.tiny_font.render(
                 ellipsize(row, self.tiny_font, rect.width - 8), True, TEXT),
                 (rect.x + 4, rect.y + 1))

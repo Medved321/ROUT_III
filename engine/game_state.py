@@ -212,3 +212,6 @@ def reset_transient_state() -> None:
     player_z = None
     # Slab occluders belong to the previous map's frame.
     platform_occluders = None
+    # Map-script walls the client has already spawned (predicted from snapshot
+    # positions). Per-party: a new party re-author triggers the wall once.
+    script_wall_fired = set()

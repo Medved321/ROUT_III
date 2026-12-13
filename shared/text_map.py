@@ -51,8 +51,8 @@ from shared.sector_map import (
     MIN_PLATFORM_THICKNESS, PORTAL_EXIT_AUTO, PORTAL_EXIT_BACK,
     PORTAL_EXIT_BACK_FLAG, PORTAL_EXIT_FRONT, PORTAL_EXIT_FRONT_FLAG,
     PORTAL_FLAG_ONE_WAY, SCRIPT_CROSS, SCRIPT_DELETE, SCRIPT_SPAWN,
-    SCRIPT_SPAWN_TYPES, SCRIPT_TARGET_LINE, SCRIPT_TARGET_SECTOR,
-    SPECIAL_DOORS, SPECIAL_PORTAL,
+    SCRIPT_SPAWN_TYPES, SCRIPT_SPAWN_WALL, SCRIPT_TARGET_LINE,
+    SCRIPT_TARGET_SECTOR, SPECIAL_DOORS, SPECIAL_PORTAL,
     LineDef, MapScript, Sector, SectorMap, SideDef, Thing, Vertex,
 )
 
@@ -308,7 +308,8 @@ class _ScriptDraft:
     """A ``СЦЕНАРИЙ`` record being parsed; indices resolve in ``_Builder``."""
 
     __slots__ = ("line", "cond", "target_kind", "target", "action",
-                 "obj_type", "x", "y", "thing", "has_cond", "has_action")
+                 "obj_type", "x", "y", "thing", "x2", "y2",
+                 "has_cond", "has_action")
 
     def __init__(self, line: int):
         self.line = line
@@ -320,13 +321,15 @@ class _ScriptDraft:
         self.x = 0.0
         self.y = 0.0
         self.thing = -1
+        self.x2 = 0.0
+        self.y2 = 0.0
         self.has_cond = False
         self.has_action = False
 
     def script(self) -> MapScript:
         return MapScript(self.cond, self.target_kind, self.target,
                          self.action, self.obj_type, self.x, self.y,
-                         self.thing)
+                         self.thing, self.x2, self.y2)
 
 
 class _Document:
@@ -493,19 +496,36 @@ def _parse_document(text: str) -> _Document:
             if active.has_action:
                 raise TextMapError(lineno, f"{what}: действие уже задано")
             if words and words[0] == "заспавнить":
-                if len(words) != 4:
-                    raise TextMapError(
-                        lineno, f"{what} требует «ЗАСПАВНИТЬ ТИП x y»")
-                name = ENEMY_TYPES.get(args[1].lower(),
-                                       THING_TYPES.get(args[1].lower(), args[1]))
-                if name not in SCRIPT_SPAWN_TYPES:
-                    raise TextMapError(
-                        lineno, f"{what}: тип «{args[1]}» нельзя заспавнить "
-                                f"(доступно: {', '.join(sorted(SCRIPT_SPAWN_TYPES))})")
-                active.action = SCRIPT_SPAWN
-                active.obj_type = name
-                active.x = _coord(args[2], lineno, what)
-                active.y = _coord(args[3], lineno, what)
+                if len(words) == 4:
+                    name = ENEMY_TYPES.get(args[1].lower(),
+                                           THING_TYPES.get(args[1].lower(), args[1]))
+                    if name not in SCRIPT_SPAWN_TYPES:
+                        raise TextMapError(
+                            lineno, f"{what}: тип «{args[1]}» нельзя заспавнить "
+                                    f"(доступно: {', '.join(sorted(SCRIPT_SPAWN_TYPES))})")
+                    active.action = SCRIPT_SPAWN
+                    active.obj_type = name
+                    active.x = _coord(args[2], lineno, what)
+                    active.y = _coord(args[3], lineno, what)
+                    active.has_action = True
+                    continue
+                if len(words) == 6 and words[1] == "стену":
+                    x1 = _coord(args[2], lineno, what)
+                    y1 = _coord(args[3], lineno, what)
+                    x2 = _coord(args[4], lineno, what)
+                    y2 = _coord(args[5], lineno, what)
+                    if not (math.isfinite(x1) and math.isfinite(y1)
+                            and math.isfinite(x2) and math.isfinite(y2)):
+                        raise TextMapError(lineno, f"{what}: стена с нечисловыми концами")
+                    if (x1, y1) == (x2, y2):
+                        raise TextMapError(lineno, f"{what}: стена нулевой длины")
+                    active.action = SCRIPT_SPAWN_WALL
+                    active.x, active.y = x1, y1
+                    active.x2, active.y2 = x2, y2
+                    active.has_action = True
+                    continue
+                raise TextMapError(
+                    lineno, f"{what}: «ЗАСПАВНИТЬ» требует «ТИП x y» или «СТЕНУ x1 y1 x2 y2»")
                 active.has_action = True
                 continue
             if len(words) == 3 and words[0] == "удалить" and words[1] == "вещь":
@@ -1374,6 +1394,9 @@ def render(sm: SectorMap) -> str:
         if sc.action == SCRIPT_SPAWN:
             out.append(f"ДЕЙСТВИЕ ЗАСПАВНИТЬ {sc.obj_type} "
                        f"{_fmt(sc.x)} {_fmt(sc.y)}")
+        elif sc.action == SCRIPT_SPAWN_WALL:
+            out.append(f"ДЕЙСТВИЕ ЗАСПАВНИТЬ СТЕНУ {_fmt(sc.x)} {_fmt(sc.y)} "
+                       f"{_fmt(sc.x2)} {_fmt(sc.y2)}")
         else:
             out.append(f"ДЕЙСТВИЕ УДАЛИТЬ ВЕЩЬ {sc.thing}")
     return "\n".join(out).rstrip("\n") + "\n"

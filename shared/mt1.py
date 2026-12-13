@@ -19,6 +19,9 @@ import zlib
 from dataclasses import dataclass
 from enum import IntEnum
 
+# SCRIPT_SPAWN_WALL lives in sector_map (the model); imported lazily inside
+# decode_scripts to break the sector_map -> mt1 -> sector_map cycle.
+
 MAGIC = b"MT1\x00"
 MT1_VERSION = 1
 
@@ -77,21 +80,30 @@ N_SIDEDEF_TEX = 3   # upper / mid / lower
 # feature keep their exact bytes. Record layout is big-endian:
 #   u16 count, then per script:
 #   u8 cond, u8 target_kind, u16 target, u8 action, u8 obj_type_len,
-#   obj_type_len bytes UTF-8, f32 x, f32 y, u16 thing (0xFFFF = none).
+#   obj_type_len bytes UTF-8, f32 x, f32 y, f32 x2, f32 y2, u16 thing
+#   (0xFFFF = none; x2/y2 are the second wall endpoint for spawn_wall).
 SCRIPT_COUNT_STRUCT = struct.Struct("!H")
 SCRIPT_HEAD_STRUCT = struct.Struct("!BBHBB")
-SCRIPT_TAIL_STRUCT = struct.Struct("!ffH")
+SCRIPT_TAIL_STRUCT = struct.Struct("!ffffH")
 SCRIPT_NO_THING = 0xFFFF
 
 SCRIPT_COND_CODES = {"cross": 0}
 SCRIPT_TARGET_CODES = {"line": 0, "sector": 1}
-SCRIPT_ACTION_CODES = {"spawn": 0, "delete": 1}
+SCRIPT_ACTION_CODES = {"spawn": 0, "delete": 1, "spawn_wall": 2}
 SCRIPT_COND_NAMES = {v: k for k, v in SCRIPT_COND_CODES.items()}
 SCRIPT_TARGET_NAMES = {v: k for k, v in SCRIPT_TARGET_CODES.items()}
 SCRIPT_ACTION_NAMES = {v: k for k, v in SCRIPT_ACTION_CODES.items()}
+SCRIPT_NO_THING = 0xFFFF
 
-SsScript = tuple[str, str, int, str, str, float, float, int]
-"""script: (cond, target_kind, target, action, obj_type, x, y, thing)."""
+# wire record for a script: cond/target-kind/target/action are small codes,
+# obj_type is a length-prefixed utf-8 name, x/y/x2/y2/thing are the spawn/
+# delete payload. x2/y2 are the second wall endpoint for spawn_wall (0/0
+# otherwise); thing is -1 (0xFFFF) when a record carries no thing index.
+SCRIPT_TAIL_STRUCT = struct.Struct("!ffffH")
+
+SsScript = tuple[str, str, int, str, str, float, float, int, float, float]
+"""script: (cond, target_kind, target, action, obj_type, x, y, thing,
+x2, y2). x2/y2 are the second wall endpoint for spawn_wall (0/0 otherwise)."""
 
 # --- BSP lump record formats (big-endian, task 2.1) ------------------------
 SEG_STRUCT = struct.Struct("!IIIBf")
@@ -433,7 +445,11 @@ def encode_scripts(scripts: list[SsScript]) -> bytes:
     if count > 0xFFFF:
         raise Mt1Error(Mt1Code.TOO_MANY_LUMPS, f"SCRIPTS: {count} records")
     out = bytearray(SCRIPT_COUNT_STRUCT.pack(count))
-    for cond, target_kind, target, action, obj_type, x, y, thing in scripts:
+    for rec in scripts:
+        (cond, target_kind, target, action, obj_type, x, y, thing,
+         *rest) = rec
+        x2 = float(rest[0]) if len(rest) > 0 else 0.0
+        y2 = float(rest[1]) if len(rest) > 1 else 0.0
         try:
             cond_code = SCRIPT_COND_CODES[cond]
         except KeyError:
@@ -460,7 +476,8 @@ def encode_scripts(scripts: list[SsScript]) -> bytes:
         out += SCRIPT_HEAD_STRUCT.pack(cond_code, target_code, target,
                                        action_code, len(name))
         out += name
-        out += SCRIPT_TAIL_STRUCT.pack(float(x), float(y), thing_code)
+        out += SCRIPT_TAIL_STRUCT.pack(float(x), float(y), float(x2),
+                                       float(y2), thing_code)
     return bytes(out)
 
 
@@ -490,7 +507,7 @@ def decode_scripts(data: bytes | None) -> list[SsScript]:
         except UnicodeDecodeError as exc:
             raise Mt1Error(Mt1Code.MALFORMED_LUMP,
                            f"SCRIPTS: invalid type name in script {i}") from exc
-        x, y, thing = SCRIPT_TAIL_STRUCT.unpack_from(data, pos)
+        x, y, x2, y2, thing = SCRIPT_TAIL_STRUCT.unpack_from(data, pos)
         pos += SCRIPT_TAIL_STRUCT.size
         try:
             cond_name = SCRIPT_COND_NAMES[cond]
@@ -499,8 +516,9 @@ def decode_scripts(data: bytes | None) -> list[SsScript]:
         except KeyError as exc:
             raise Mt1Error(Mt1Code.OUT_OF_RANGE,
                            f"SCRIPTS: unknown code in script {i}") from exc
+        thing = -1 if thing == SCRIPT_NO_THING else thing
         out.append((cond_name, target_name, target, action_name, obj_type,
-                    x, y, -1 if thing == SCRIPT_NO_THING else thing))
+                    x, y, thing, x2, y2))
     if pos != len(data):
         raise Mt1Error(Mt1Code.MALFORMED_LUMP,
                        f"SCRIPTS: {len(data) - pos} trailing bytes")

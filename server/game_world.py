@@ -17,7 +17,11 @@ from shared.components import (
     Stats, Gravity, CollisionData, JumpState,
 )
 from shared.map_data import GameMap, TILE
-from shared.sector_map import SectorMap, KEY_BITS, EYE_HEIGHT, ACTOR_HEIGHT
+from shared.sector_map import (
+    SectorMap, KEY_BITS, EYE_HEIGHT, ACTOR_HEIGHT,
+    SCRIPT_DELETE, SCRIPT_SPAWN, SCRIPT_SPAWN_WALL, SCRIPT_TARGET_LINE,
+    SCRIPT_TARGET_SECTOR, LineDef, SideDef, Vertex,
+)
 from shared.combat import (
     DEFAULT_TICK_RATE, USE_REASON_OK, USE_REASON_CODES,
     fps60_per_tick, ms_to_ticks, normalize_angle, tick_interval,
@@ -62,6 +66,12 @@ SECRET_SPECIAL = 9
 # a floating-point hair under that distance would make ``can_move_px`` reject
 # the spawn as "inside the wall".
 PORTAL_EXIT_MARGIN = 0.5
+
+# Entity ids travel as uint16 in ``WORLD_STATE``.  A scenario spawn that would
+# exceed the field is skipped instead of wrapping: a wrapped id would collide
+# with a live entity, and an unguarded ``struct.pack`` would take the whole
+# broadcast down with it.
+MAX_WIRE_ID = 0xFFFF
 
 
 def _spawn_px(spawns: list[tuple[float, float]]) -> tuple[float, float]:
@@ -188,6 +198,313 @@ class GameWorld:
                     self._portal_front_signs[li] = front_sign(li, frame)
         self._portal_used: set[int] = set()
 
+        # Map scripts (condition -> action).  Compiled once per world: the map
+        # is immutable and shared between parties, and a map without scripts
+        # pays a single empty-list test on the hot path.  State is per player
+        # entity and re-seeded on join/respawn so neither the starting spot nor
+        # a teleport counts as a crossing.
+        self._scripts: list[dict] = self._compile_scripts()
+        self._script_line_side: dict[int, list[int]] = {}
+        self._script_sector_inside: dict[int, list[int]] = {}
+        self._script_moves: dict[int, list[tuple[float, float, float, float]]] = {}
+        self._script_portals: dict[int, set[int]] = {}
+
+    # ------------------------------------------------------------------
+    #  Map scripts: compile + per-player state
+    # ------------------------------------------------------------------
+    def _compile_scripts(self) -> list[dict]:
+        """Validate authored scenarios once and freeze them in a fast form.
+
+        A map is validated before a party starts, but the world still drops a
+        script it cannot execute instead of trusting the data: one malformed
+        record must not take the tick down.  The enriched form carries the
+        precomputed line frame so the crossing test does not rebuild it every
+        tick, and the target sector index for the inside/outside test.
+        """
+        authored = getattr(self.game_map, 'scripts', None) or []
+        if not authored:
+            return []
+        linedefs = getattr(self.game_map, 'linedefs', None)
+        verts = getattr(self.game_map, 'verts', None)
+        sectors = getattr(self.game_map, 'sectors', None)
+        line_frame = getattr(self.game_map, '_line_frame', None)
+        sectors_at = getattr(self.game_map, 'sectors_at', None)
+        floor_under = getattr(self.game_map, 'floor_under', None)
+        support_at = getattr(self.game_map, 'support_at', None)
+        things = getattr(self.game_map, 'things', None) or []
+
+        out: list[dict] = []
+        for i, sc in enumerate(authored):
+            if getattr(sc, 'cond', None) != 'cross':
+                continue
+            action = getattr(sc, 'action', None)
+            entry = {
+                'kind': None,
+                'target': getattr(sc, 'target', -1),
+                'frame': None,
+                'action': action,
+                'obj_type': getattr(sc, 'obj_type', ''),
+                'x': 0.0,
+                'y': 0.0,
+                'thing': getattr(sc, 'thing', -1),
+            }
+            kind = getattr(sc, 'target_kind', None)
+            if kind == SCRIPT_TARGET_LINE:
+                if (linedefs is None or verts is None or line_frame is None
+                        or not 0 <= entry['target'] < len(linedefs)):
+                    continue
+                frame = line_frame(entry['target'], linedefs, verts)
+                if frame is None:
+                    continue
+                entry['kind'] = 'line'
+                entry['frame'] = frame
+            elif kind == SCRIPT_TARGET_SECTOR:
+                if (sectors is None
+                        or not 0 <= entry['target'] < len(sectors)):
+                    continue
+                entry['kind'] = 'sector'
+            else:
+                continue
+
+            if action == SCRIPT_SPAWN:
+                if (entry['obj_type'] not in ENEMY_DB
+                        and entry['obj_type'] not in ITEM_DB):
+                    continue
+                x = float(getattr(sc, 'x', 0.0))
+                y = float(getattr(sc, 'y', 0.0))
+                if not (math.isfinite(x) and math.isfinite(y)):
+                    continue
+                # Spawn point: an ordinary floor with ACTOR_HEIGHT clearance,
+                # the same rule a thing placement must satisfy.  The point may
+                # sit in ANY ordinary sector (a script spawning inside a nested
+                # room is valid, e.g. sector1.mts line-4 soldier in room 2);
+                # only pure void / a floating slab without a host are refused.
+                if sectors_at is not None and sectors is not None:
+                    ids = sectors_at(x, y)
+                    if not ids or all(sectors[i].floating for i in ids):
+                        continue
+                    host = next(i for i in ids if not sectors[i].floating)
+                    if (floor_under is not None and support_at is not None
+                            and support_at(x, y, floor_under(x, y),
+                                           allow_platforms=False) is None):
+                        continue
+                    # the floor must belong to the host sector's plane
+                    if floor_under is not None:
+                        fz = floor_under(x, y)
+                        if fz is None or not math.isfinite(fz):
+                            continue
+                entry['x'], entry['y'] = x, y
+            elif action == SCRIPT_DELETE:
+                if not 0 <= entry['thing'] < len(things):
+                    continue
+            elif action == SCRIPT_SPAWN_WALL:
+                x = float(getattr(sc, 'x', 0.0))
+                y = float(getattr(sc, 'y', 0.0))
+                x2 = float(getattr(sc, 'x2', 0.0))
+                y2 = float(getattr(sc, 'y2', 0.0))
+                if not (math.isfinite(x) and math.isfinite(y)
+                        and math.isfinite(x2) and math.isfinite(y2)):
+                    continue
+                if (x, y) == (x2, y2):
+                    continue
+                mid_x, mid_y = (x + x2) * 0.5, (y + y2) * 0.5
+                if sectors_at is not None and sectors is not None:
+                    ids = sectors_at(mid_x, mid_y)
+                    if not ids or all(sectors[i].floating for i in ids):
+                        continue
+                entry['x'], entry['y'], entry['x2'], entry['y2'] = x, y, x2, y2
+                entry['script_index'] = i
+            else:
+                continue
+            out.append(entry)
+        return out
+
+    @staticmethod
+    def _script_side(frame: tuple, x: float, y: float) -> int:
+        """Signed side of a line frame: +1 normal side, -1 other, 0 on it."""
+        ax, ay, _tx, _ty, nx, ny, _length = frame
+        d = (x - ax) * nx + (y - ay) * ny
+        if d > 1e-9:
+            return 1
+        if d < -1e-9:
+            return -1
+        return 0
+
+    def _script_seed_state(self, eid: int) -> None:
+        """Seed side/inside state from the current position without firing.
+
+        Join and respawn land a player somewhere; a script must not read that
+        landing as "crossed" or "entered".  Teleports use the same rule for the
+        sector target (see ``_update_scripts``): the destination is state, not
+        an event.
+        """
+        if not self._scripts:
+            return
+        pos = self.entities.get_component(eid, Position)
+        if pos is None:
+            return
+        sides = [0] * len(self._scripts)
+        inside = [0] * len(self._scripts)
+        find_sector = getattr(self.game_map, 'find_sector_at', None)
+        for i, sc in enumerate(self._scripts):
+            if sc['kind'] == 'line':
+                sides[i] = self._script_side(sc['frame'], pos.x, pos.y)
+            elif find_sector is not None:
+                inside[i] = 1 if find_sector(pos.x, pos.y) == sc['target'] else 0
+        self._script_line_side[eid] = sides
+        self._script_sector_inside[eid] = inside
+
+    def _record_script_step(self, eid: int, x0: float, y0: float,
+                            x1: float, y1: float) -> None:
+        moves = self._script_moves.get(eid)
+        if moves is None:
+            self._script_moves[eid] = [(x0, y0, x1, y1)]
+        else:
+            moves.append((x0, y0, x1, y1))
+
+    def _update_scripts(self) -> None:
+        """Fire scenarios once per actual crossing, after this tick's movement.
+
+        Line targets use the swept sub-steps, so a dash that covers 75 px in a
+        tick still produces a crossing instead of jumping over the line.  A
+        sector target fires on outside -> inside only: standing still or
+        walking around inside changes nothing.  Dead players trigger nothing,
+        and enemies are not even considered.
+        """
+        if not self._scripts:
+            return
+        find_sector = getattr(self.game_map, 'find_sector_at', None)
+        for pid, eid in self.players.items():
+            pos = self.entities.get_component(eid, Position)
+            hp = self.entities.get_component(eid, Health)
+            if pos is None or hp is None or hp.value <= 0:
+                continue
+            sides = self._script_line_side.get(eid)
+            inside = self._script_sector_inside.get(eid)
+            if sides is None or inside is None:
+                self._script_seed_state(eid)
+                continue
+            moves = self._script_moves.get(eid, ())
+            ports = self._script_portals.get(eid, set())
+            fired: list[dict] = []
+            for i, sc in enumerate(self._scripts):
+                if sc['kind'] == 'line':
+                    crossed = sc['target'] in ports
+                    frame = sc['frame']
+                    if not crossed:
+                        crossed = SectorMap.script_crossed(
+                            frame, moves, self._script_line_side.get(eid, []),
+                            i)
+                    if crossed:
+                        fired.append(sc)
+                    side_now = self._script_side(frame, pos.x, pos.y)
+                    if side_now != 0:
+                        sides[i] = side_now
+                elif find_sector is not None:
+                    now = 1 if find_sector(pos.x, pos.y) == sc['target'] else 0
+                    # A portal lands the player somewhere else; that landing is
+                    # not an entrance, so the inside flag is updated silently.
+                    if now and not inside[i] and not ports:
+                        fired.append(sc)
+                    inside[i] = now
+            for sc in fired:
+                self._apply_script(sc)
+
+    @staticmethod
+    def _script_cross_within(frame: tuple, x0: float, y0: float,
+                             x1: float, y1: float,
+                             s0: int, s1: int) -> bool:
+        """Is the movement segment's intersection inside the linedef?
+
+        A sign change alone would also fire for a player walking past the
+        extension of a short line; ``u`` in ``[0, 1]`` pins the crossing to the
+        authored segment.
+        """
+        ax, ay, tx, ty, _nx, _ny, length = frame
+        den = s0 - s1
+        if abs(den) <= 1e-12:
+            return False
+        f = s0 / den
+        if f < 0.0 or f > 1.0:
+            return False
+        hx = x0 + (x1 - x0) * f
+        hy = y0 + (y1 - y0) * f
+        u = ((hx - ax) * tx + (hy - ay) * ty) / length
+        return 0.0 <= u <= 1.0
+
+    def _apply_script(self, sc: dict) -> None:
+        if sc['action'] == SCRIPT_SPAWN:
+            if sc['obj_type'] in ENEMY_DB:
+                self._add_enemy(sc['obj_type'], sc['x'], sc['y'],
+                                random.uniform(0, 2 * math.pi))
+            elif self._item_id_seq < MAX_WIRE_ID:
+                self._add_item(sc['obj_type'], sc['x'], sc['y'])
+        elif sc['action'] == SCRIPT_DELETE:
+            self._delete_thing(sc['thing'])
+        elif sc['action'] == SCRIPT_SPAWN_WALL:
+            if self.game_map is not None:
+                self.game_map.spawn_script_wall(sc)
+
+    def _add_script_wall(self, sc: dict) -> None:
+        """Insert a one-sided wall segment authored by a spawn_wall script.
+
+        The wall is real map geometry (a one-sided linedef with its front
+        sidedef facing the sector under the wall's midpoint), so movement,
+        sight, hitscan and projectiles treat it as a wall immediately; the
+        client receives it in the next map snapshot. ``origin_script`` marks
+        the linedef so a later script edit can retarget it; the record is not
+        a thing and never enters the thing lists.
+        """
+        if not self.game_map or not hasattr(self.game_map, 'linedefs'):
+            return
+        x1, y1, x2, y2 = sc['x'], sc['y'], sc.get('x2', 0.0), sc.get('y2', 0.0)
+        if (x1, y1) == (x2, y2):
+            return
+        mid_x, mid_y = (x1 + x2) * 0.5, (y1 + y2) * 0.5
+        host = self.game_map.find_sector_at(mid_x, mid_y)
+        if host is None or host < 0:
+            return
+        if getattr(self.game_map.sectors[host], 'floating', False):
+            return
+        sides = self.game_map.sidedefs
+        front = len(sides)
+        sides.append(SideDef(upper='', mid='wall', lower='', x_off=0, y_off=0,
+                             sector=host))
+        ld = LineDef(v1=-1, v2=-1, front=front, back=-1,
+                     origin_script=sc.get('script_index', -1))
+        # endpoints: store world coords on the linedef as runtime-only tags
+        # (the renderer reads linedef geometry from vertices; for a script
+        # wall we add two throwaway vertices at the end of the vertex list).
+        verts = self.game_map.verts
+        ld.v1, ld.v2 = len(verts), len(verts) + 1
+        verts.append(Vertex(x1, y1))
+        verts.append(Vertex(x2, y2))
+        self.game_map.linedefs.append(ld)
+        self.game_map.invalidate()
+        self._script_wall_lines = getattr(self, '_script_wall_lines', []) + [len(self.game_map.linedefs) - 1]
+
+    def _delete_thing(self, thing: int) -> None:
+        """Remove a map-placed entity without a death animation or a corpse.
+
+        Only records that came from the map are eligible (``origin_thing``);
+        a script cannot delete an entity another script spawned.  The record
+        stays in its list, hidden by ``a = False``, so the existing wave reset
+        can bring it back exactly like a taken pickup.
+        """
+        for en in self.enemies:
+            if en.get('origin_thing') == thing and en['a']:
+                en['a'] = False
+                en['dying'] = 0
+                en['d_flash'] = 0
+                en['alert'] = False
+                en['attack_from'] = None
+                en['attack_ticks'] = 0
+                return
+        for it in self.items:
+            if it.get('origin_thing') == thing and it['a']:
+                it['a'] = False
+                return
+
     # ------------------------------------------------------------------
     #  Player management
     # ------------------------------------------------------------------
@@ -223,6 +540,7 @@ class GameWorld:
         self.players[player_id] = eid
         self._player_start[player_id] = (sx, sy)
         self._secrets_found[player_id] = set()
+        self._script_seed_state(eid)
         return eid
 
     def remove_player(self, player_id: int) -> None:
@@ -231,6 +549,10 @@ class GameWorld:
         self._use_reason.pop(player_id, None)
         self._secrets_found.pop(player_id, None)
         if eid is not None:
+            self._script_line_side.pop(eid, None)
+            self._script_sector_inside.pop(eid, None)
+            self._script_moves.pop(eid, None)
+            self._script_portals.pop(eid, None)
             self.entities.destroy(eid)
             self._use_held.pop(eid, None)
 
@@ -413,7 +735,13 @@ class GameWorld:
             self._add_enemy(etype, sx, sy, random.uniform(0, 2 * math.pi))
 
     def _add_enemy(self, etype: str, x: float, y: float, angle: float,
-                   tick_rate: int | None = None) -> None:
+                   tick_rate: int | None = None,
+                   origin_thing: int | None = None) -> bool:
+        # The id is a uint16 on the wire; at the ceiling the spawn is skipped
+        # rather than wrapped, because a wrapped id aliases a live enemy in
+        # every client and ``struct.pack`` would fail the whole snapshot.
+        if self._enemy_id_seq >= MAX_WIRE_ID:
+            return False
         rate = self.tick_rate if tick_rate is None else validate_tick_rate(tick_rate)
         db = ENEMY_DB[etype]
         self._enemy_id_seq += 1
@@ -445,7 +773,11 @@ class GameWorld:
             'spawn_z': self._ground_z(x, y),
             'attack_from': None,
             'attack_ticks': 0,
+            # Index into the map's ``things`` for map-placed enemies; a
+            # scenario "delete" may only remove those, never a spawned one.
+            'origin_thing': origin_thing,
         })
+        return True
 
     def spawn_enemies_from_map(self) -> int:
         """Spawn every enemy placed on the map (``SectorMap.things``).
@@ -459,13 +791,14 @@ class GameWorld:
         if not things:
             return 0
         count = 0
-        for t in things:
+        for ti, t in enumerate(things):
             itype = getattr(t, 'type', None)
             if itype not in ENEMY_DB:
                 continue
-            self._add_enemy(itype, float(t.x), float(t.y),
-                            float(getattr(t, 'angle', 0.0)))
-            count += 1
+            if self._add_enemy(itype, float(t.x), float(t.y),
+                               float(getattr(t, 'angle', 0.0)),
+                               origin_thing=ti):
+                count += 1
         return count
 
     # ------------------------------------------------------------------
@@ -488,20 +821,36 @@ class GameWorld:
         if not things:
             return 0
         count = 0
-        for t in things:
+        for ti, t in enumerate(things):
             itype = getattr(t, 'type', None)
             if itype not in ITEM_DB:
                 continue
-            self._item_id_seq += 1
-            self.items.append({
-                'id': self._item_id_seq,
-                'x': float(t.x),
-                'y': float(t.y),
-                't': itype,
-                'a': True,
-            })
-            count += 1
+            if self._add_item(itype, float(t.x), float(t.y),
+                              origin_thing=ti):
+                count += 1
         return count
+
+    def _add_item(self, itype: str, x: float, y: float,
+                  origin_thing: int | None = None) -> bool:
+        """Add one pickup record; ``origin_thing`` marks a map placement.
+
+        The id is a uint16 on the wire, so an exhausted counter skips the
+        spawn instead of aliasing another item or breaking the snapshot.
+        """
+        if itype not in ITEM_DB or self._item_id_seq >= MAX_WIRE_ID:
+            return False
+        self._item_id_seq += 1
+        self.items.append({
+            'id': self._item_id_seq,
+            'x': float(x),
+            'y': float(y),
+            't': itype,
+            'a': True,
+            # Index into ``things`` for map-placed items; ``None`` for an item
+            # created by a scenario, which no scenario may delete.
+            'origin_thing': origin_thing,
+        })
+        return True
 
     # ------------------------------------------------------------------
     #  Doors (runtime state machine) + dynamic blocking
@@ -735,6 +1084,10 @@ class GameWorld:
         # hitscans and projectiles may pass this tick.
         self._update_doors()
         self._apply_movement()
+        # After the movement whose sub-steps decide crossings, so a line is
+        # fired from the swept path, not from the position at the end of the
+        # tick.  Sector scripts use the same movement state.
+        self._update_scripts()
         # After the movement that consumed this tick's dash speed, so a dash
         # grants exactly DASH_TICKS ticks of boosted movement.
         self._update_dash()
@@ -762,12 +1115,16 @@ class GameWorld:
         # One teleport per entity per tick: without this a diagonal dash could
         # cross a portal on X and immediately cross its partner on Y.
         self._portal_used.clear()
+        if self._scripts:
+            self._script_moves.clear()
+            self._script_portals.clear()
         for eid, comps in self.entities.query(Position, Velocity, Collider):
             pos: Position = comps[Position]
             vel: Velocity = comps[Velocity]
             r = comps[Collider].radius
             col = self.entities.get_component(eid, CollisionData)
             grounded = True if col is None else col.grounded
+            scripted = bool(self._scripts) and self.entities.get_component(eid, Player) is not None
             # can_move_px() only tests the destination, so a dash step could
             # land past a solid sector linedef (zero thickness).  Steps within
             # MAX_MOVE_STEP_PX -- i.e. every ordinary walking step -- take the
@@ -775,9 +1132,11 @@ class GameWorld:
             # split into equal sub-steps and stop at the first blocked one.
             moved = False
             if vel.dx != 0.0:
-                moved = self._advance_axis(pos, vel.dx, r, 0, eid, grounded)
+                moved = self._advance_axis(pos, vel.dx, r, 0, eid, grounded,
+                                          scripted=scripted)
             if vel.dy != 0.0 and not moved:
-                moved = self._advance_axis(pos, vel.dy, r, 1, eid, grounded)
+                moved = self._advance_axis(pos, vel.dy, r, 1, eid, grounded,
+                                          scripted=scripted)
             vel.dx = 0.0
             vel.dy = 0.0
             # Grounded walking keeps the old rule: support_at() limits both
@@ -880,6 +1239,11 @@ class GameWorld:
             break
         if hit is None:
             return None
+        if self._scripts and eid is not None:
+            # The source line was really crossed by the teleport, so a script
+            # targeting it must fire even though the sub-step is not carried
+            # through to the destination.
+            self._script_portals.setdefault(eid, set()).add(src)
         hx, hy, side = hit
         self._portal_used.add(eid)
         rot = self.entities.get_component(eid, Rotation)
@@ -938,14 +1302,21 @@ class GameWorld:
 
     def _advance_axis(self, pos: Position, step: float, r: float,
                       axis: int, eid: int | None = None,
-                      grounded: bool = True) -> bool:
+                      grounded: bool = True, scripted: bool = False) -> bool:
         """Advance ``pos`` along one axis by ``step``, stopping at the first
         blocked sub-step.  Axes stay independent, so wall sliding is preserved.
 
         Returns ``True`` when the actor was teleported so ``_apply_movement``
         can stop the other axis and clear velocity for this tick.
+
+        Movement sub-steps accepted by ``_step_free`` are remembered for a
+        scenario line target: a dash covers 75 px/tick and a crossing must be
+        detected from the actual swept path, not from the position at the end
+        of the tick (a script therefore never misses a fast crossing).
         """
+        _record = self._record_script_step if scripted else None
         cur = pos.x if axis == 0 else pos.y
+
         a = abs(step)
         if a <= self.max_move_step_px:
             nxt = cur + step
@@ -964,6 +1335,8 @@ class GameWorld:
                     return False
             z = self._step_free(pos, nxt, r, axis, grounded)
             if z is not None:
+                if _record is not None:
+                    _record(eid, p0[0], p0[1], p1[0], p1[1])
                 self._set_axis(pos, nxt, axis)
                 pos.z = z
             return False
@@ -986,6 +1359,8 @@ class GameWorld:
             z = self._step_free(pos, nxt, r, axis, grounded)
             if z is None:
                 break
+            if _record is not None:
+                _record(eid, prev, other, nxt, other)
             self._set_axis(pos, nxt, axis)
             pos.z = z
             cur = nxt
@@ -1809,6 +2184,10 @@ class GameWorld:
         # The entry point's support, not the height the player died at: a
         # death on a slab must not respawn the player in mid-air.
         pos.z = self._ground_z(start[0], start[1])
+        # Re-seed scripts after the teleport: coming back to the entry point
+        # is not a crossing/entrance event, so the first post-respawn tick must
+        # start from the new position, not from where the player died.
+        self._script_seed_state(eid)
         hp.value = PLAYER_MAX_HP
         pl.state = 0
         # A player killed mid-dash would keep dashing out of the respawn point,

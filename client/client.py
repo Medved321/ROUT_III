@@ -10,7 +10,9 @@ from collections import deque
 import pygame
 
 from shared.map_data import GameMap
-from shared.sector_map import MAP_FORMAT_SECTOR, SectorMap
+from shared.sector_map import (
+    MAP_FORMAT_SECTOR, SCRIPT_SPAWN_WALL, SectorMap,
+)
 from shared.combat import (
     wpn_cooldown_ticks, FPS_60, TAU, fps60_per_tick, normalize_angle,
     tick_interval, FIRE_REASON_CODES, USE_REASON_LOCKED)
@@ -129,6 +131,14 @@ class GameClient:
         self.player_id: int | None = None
         self.local_x: float = 96.0
         self.local_y: float = 96.0
+        # Script-wall prediction state: the client repeats the same shared
+        # crossing rule over snapshot positions of the local player and
+        # inserts authored spawn_wall segments into its own copy of the map.
+        # The server is the authority for movement; this only draws the wall
+        # the server already collides with, so it is not a second executor.
+        self._script_wall_prev: tuple[float, float] | None = None
+        self._script_wall_sides: dict[int, int] = {}
+        self._script_wall_fired: set[int] = set()
         # Support height under the local player, straight from the snapshot.
         # None until the first snapshot of a sector party, and always None on
         # a tile map, where the world is flat by construction.
@@ -759,6 +769,9 @@ class GameClient:
             self.sector_map = SectorMap.from_bytes(self.network.map_data)
             self.bridge = RenderBridge(self.renderer.screen)
             self.bridge.set_sector_map(self.sector_map)
+            self._script_wall_prev = None
+            self._script_wall_sides.clear()
+            self._script_wall_fired.clear()
         else:
             self.game_map = GameMap.from_bytes(
                 self.network.map_data,
@@ -1174,6 +1187,9 @@ class GameClient:
         self._sfx_prev_state = 0
         self._pause_bg = None
         self._end_bg = None
+        self._script_wall_prev = None
+        self._script_wall_sides.clear()
+        self._script_wall_fired.clear()
         self.match_phase = 'playing'
         self.match_winner = 0
         self.match_time_left = 0
@@ -1445,6 +1461,64 @@ class GameClient:
         # here, so the network input rate does not depend on the frame rate.
         # The loop always samples the freshest state via `_input_snapshot`.
 
+    def _script_wall_tick(self) -> None:
+        """Predict authored spawn_wall lines into the client's own map copy.
+
+        The server is the only authority that fires a script (it owns the
+        fired-set and the side bookkeeping).  The client repeats the *same*
+        shared crossing rule over its own snapshot positions so a wall the
+        server has already inserted server-side appears on screen during the
+        current party instead of only on the next join.  It inserts at most
+        one wall per authored script, gated on the local fired-set, so it
+        cannot spawn more than the server does.
+        """
+        sm = self.sector_map
+        if sm is None or not sm.scripts:
+            return
+        if self.player_id is None:
+            return
+        latest = self.network.latest_state
+        if latest is None:
+            return
+        pos = None
+        for p in latest[1]:
+            if p["id"] == self.player_id:
+                pos = (float(p["x"]), float(p["y"]))
+                break
+        if pos is None:
+            return
+        px, py = pos
+        prev = self._script_wall_prev
+        self._script_wall_prev = (px, py)
+        if prev is None:
+            return
+        moves = [(prev[0], prev[1], px, py)]
+        sides = self._script_wall_sides
+        for i, sc in enumerate(sm.scripts):
+            if sc.get("action") != SCRIPT_SPAWN_WALL:
+                continue
+            if i in self._script_wall_fired:
+                continue
+            frame = sc.get("frame")
+            if frame is None:
+                continue
+            if not SectorMap.script_crossed(frame, moves, sides, i):
+                continue
+            self._script_wall_fired.add(i)
+            try:
+                sm.spawn_script_wall(sc)
+            except Exception:
+                # Prediction must never take the client down; the server's
+                # copy is the authoritative one.
+                continue
+            bridge = getattr(self, "bridge", None)
+            if bridge is not None and hasattr(bridge, "sector_scene"):
+                try:
+                    bridge.sector_scene.rebuild_from_map()
+                except Exception:
+                    continue
+            return
+
     def _update_local_state(self) -> None:
         now = time.monotonic()
         render_state = self.network.interpolated_state(now)
@@ -1500,6 +1574,7 @@ class GameClient:
                 # camera must keep the "no vertical" path there.
                 self.local_z = (p.get("z")
                                 if self.sector_map is not None else None)
+                self._script_wall_tick()
                 self.local_health = p["health"]
                 self.local_weapon = p["wpn"]
                 self.local_ammo = p.get("ammo", self.local_ammo)
