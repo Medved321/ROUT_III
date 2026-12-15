@@ -89,7 +89,8 @@ SCRIPT_NO_THING = 0xFFFF
 
 SCRIPT_COND_CODES = {"cross": 0}
 SCRIPT_TARGET_CODES = {"line": 0, "sector": 1}
-SCRIPT_ACTION_CODES = {"spawn": 0, "delete": 1, "spawn_wall": 2}
+SCRIPT_ACTION_CODES = {"spawn": 0, "delete": 1, "spawn_wall": 2,
+                       "delete_line": 3}
 SCRIPT_COND_NAMES = {v: k for k, v in SCRIPT_COND_CODES.items()}
 SCRIPT_TARGET_NAMES = {v: k for k, v in SCRIPT_TARGET_CODES.items()}
 SCRIPT_ACTION_NAMES = {v: k for k, v in SCRIPT_ACTION_CODES.items()}

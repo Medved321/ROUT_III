@@ -11,7 +11,7 @@ import pygame
 
 from shared.map_data import GameMap
 from shared.sector_map import (
-    MAP_FORMAT_SECTOR, SCRIPT_SPAWN_WALL, SectorMap,
+    MAP_FORMAT_SECTOR, SCRIPT_DELETE_LINE, SCRIPT_SPAWN_WALL, SectorMap,
 )
 from shared.combat import (
     wpn_cooldown_ticks, FPS_60, TAU, fps60_per_tick, normalize_angle,
@@ -1462,15 +1462,14 @@ class GameClient:
         # The loop always samples the freshest state via `_input_snapshot`.
 
     def _script_wall_tick(self) -> None:
-        """Predict authored spawn_wall lines into the client's own map copy.
+        """Predict authored line edits into the client's own map copy.
 
         The server is the only authority that fires a script (it owns the
-        fired-set and the side bookkeeping).  The client repeats the *same*
-        shared crossing rule over its own snapshot positions so a wall the
-        server has already inserted server-side appears on screen during the
-        current party instead of only on the next join.  It inserts at most
-        one wall per authored script, gated on the local fired-set, so it
-        cannot spawn more than the server does.
+        side bookkeeping).  The client repeats the *same* shared crossing
+        rule over its own snapshot positions so a spawned wall appears, or a
+        deleted line disappears, during the current party instead of only on
+        the next join.  Each script fires at most once locally, so prediction
+        cannot outrun the server.
         """
         sm = self.sector_map
         if sm is None or not sm.scripts:
@@ -1494,19 +1493,32 @@ class GameClient:
             return
         moves = [(prev[0], prev[1], px, py)]
         sides = self._script_wall_sides
+        # The authored map holds MapScript dataclasses, not the server's
+        # compiled dicts: read fields with getattr and derive the same line
+        # frame once per script (the server does it in _compile_scripts).
+        line_frame = getattr(sm, '_line_frame', None)
         for i, sc in enumerate(sm.scripts):
-            if sc.get("action") != SCRIPT_SPAWN_WALL:
+            action = getattr(sc, "action", None)
+            if action not in (SCRIPT_SPAWN_WALL, SCRIPT_DELETE_LINE):
                 continue
             if i in self._script_wall_fired:
                 continue
-            frame = sc.get("frame")
+            if getattr(sc, "target_kind", None) != "line" or line_frame is None:
+                continue
+            target = getattr(sc, "target", -1)
+            if not 0 <= target < len(sm.linedefs):
+                continue
+            frame = line_frame(target, sm.linedefs, sm.verts)
             if frame is None:
                 continue
             if not SectorMap.script_crossed(frame, moves, sides, i):
                 continue
             self._script_wall_fired.add(i)
             try:
-                sm.spawn_script_wall(sc)
+                if action == SCRIPT_SPAWN_WALL:
+                    sm.spawn_script_wall(sc)
+                else:
+                    sm.delete_script_line(int(getattr(sc, "thing", -1)))
             except Exception:
                 # Prediction must never take the client down; the server's
                 # copy is the authoritative one.

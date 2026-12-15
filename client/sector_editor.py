@@ -134,7 +134,9 @@ def _item_from_json(kind: str, item) -> object:
     if kind == "scripts":
         return MapScript(str(item[0]), str(item[1]), int(item[2]),
                          str(item[3]), str(item[4]), float(item[5]),
-                         float(item[6]), int(item[7]))
+                         float(item[6]), int(item[7]),
+                         float(item[8]) if len(item) > 8 else 0.0,
+                         float(item[9]) if len(item) > 9 else 0.0)
     return Thing(float(item[0]), float(item[1]), str(item[2]), int(item[3]),
                  float(item[4]))
 
@@ -220,6 +222,10 @@ def _apply_item(obj, kind: str, item) -> None:
          obj.x, obj.y, obj.thing) = (
             str(item[0]), str(item[1]), int(item[2]), str(item[3]),
             str(item[4]), float(item[5]), float(item[6]), int(item[7]))
+        # The wall endpoints travel in the undo entries too: without them a
+        # Ctrl+Z/Ctrl+Y round trip silently collapses a spawn_wall to (0,0).
+        if hasattr(obj, 'x2') and len(item) > 9:
+            obj.x2, obj.y2 = float(item[8]), float(item[9])
     else:
         obj.x, obj.y, obj.type, obj.angle, obj.z = (
             float(item[0]), float(item[1]), str(item[2]), int(item[3]),

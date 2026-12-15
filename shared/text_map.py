@@ -50,7 +50,8 @@ from shared.sector_map import (
     DOOR_TEXTURE_BY_LOCK, DOOR_TEXTURE_NONE, KEY_LOCK_BY_ITEM, KEY_TYPES,
     MIN_PLATFORM_THICKNESS, PORTAL_EXIT_AUTO, PORTAL_EXIT_BACK,
     PORTAL_EXIT_BACK_FLAG, PORTAL_EXIT_FRONT, PORTAL_EXIT_FRONT_FLAG,
-    PORTAL_FLAG_ONE_WAY, SCRIPT_CROSS, SCRIPT_DELETE, SCRIPT_SPAWN,
+    PORTAL_FLAG_ONE_WAY, SCRIPT_CROSS, SCRIPT_DELETE, SCRIPT_DELETE_LINE,
+    SCRIPT_SPAWN,
     SCRIPT_SPAWN_TYPES, SCRIPT_SPAWN_WALL, SCRIPT_TARGET_LINE,
     SCRIPT_TARGET_SECTOR, SPECIAL_DOORS, SPECIAL_PORTAL,
     LineDef, MapScript, Sector, SectorMap, SideDef, Thing, Vertex,
@@ -533,9 +534,15 @@ def _parse_document(text: str) -> _Document:
                 active.thing = _int(args[2], lineno, what, 0, MAX_TAG, "вещи")
                 active.has_action = True
                 continue
+            if len(words) == 3 and words[0] == "удалить" and words[1] == "линию":
+                active.action = SCRIPT_DELETE_LINE
+                active.thing = _int(args[2], lineno, what, 0, MAX_TAG, "линии")
+                active.has_action = True
+                continue
             raise TextMapError(
-                lineno, f"{what} требует «ЗАСПАВНИТЬ ТИП x y» или "
-                        f"«УДАЛИТЬ ВЕЩЬ N»")
+                lineno, f"{what} требует «ЗАСПАВНИТЬ ТИП x y», "
+                        f"«ЗАСПАВНИТЬ СТЕНУ x1 y1 x2 y2», "
+                        f"«УДАЛИТЬ ВЕЩЬ N» или «УДАЛИТЬ ЛИНИЮ N»")
         if kw not in _KEYWORDS:
             raise TextMapError(lineno, f"неизвестная команда «{parts[0]}»")
 
@@ -1397,6 +1404,8 @@ def render(sm: SectorMap) -> str:
         elif sc.action == SCRIPT_SPAWN_WALL:
             out.append(f"ДЕЙСТВИЕ ЗАСПАВНИТЬ СТЕНУ {_fmt(sc.x)} {_fmt(sc.y)} "
                        f"{_fmt(sc.x2)} {_fmt(sc.y2)}")
+        elif sc.action == SCRIPT_DELETE_LINE:
+            out.append(f"ДЕЙСТВИЕ УДАЛИТЬ ЛИНИЮ {sc.thing}")
         else:
             out.append(f"ДЕЙСТВИЕ УДАЛИТЬ ВЕЩЬ {sc.thing}")
     return "\n".join(out).rstrip("\n") + "\n"

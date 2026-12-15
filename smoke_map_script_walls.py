@@ -18,7 +18,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from shared.components import Position
 from shared.sector_map import (
-    SCRIPT_SPAWN_WALL, SectorMap, Vertex, LineDef, SideDef, Sector,
+    SCRIPT_DELETE_LINE, SCRIPT_SPAWN_WALL, SectorMap, Vertex, LineDef,
+    SideDef, Sector,
 )
 from shared.text_map import parse, render
 from shared.mt1 import encode_scripts, decode_scripts
@@ -204,6 +205,116 @@ def main() -> int:
     w10._update_scripts()
     if len(w10.game_map.linedefs) != before10:
         fails.append("10 second tick with no sign change must not spawn again")
+
+    # 11. JSON history (editor undo/redo) carries the wall endpoints.  Losing
+    #     them silently turns a spawn_wall into a zero-length line on redo.
+    sm11 = _room()
+    wall11 = {'cond': 'cross', 'target_kind': 'line', 'target': 0,
+              'action': SCRIPT_SPAWN_WALL, 'obj_type': '', 'x': 300.0,
+              'y': 400.0, 'thing': -1, 'x2': 900.0, 'y2': 800.0}
+    from shared.sector_map import MapScript
+    sm11.scripts.append(MapScript(**wall11))
+    back11 = SectorMap.from_json(sm11.to_json())
+    if [(round(s.x2), round(s.y2)) for s in back11.scripts] != [(900, 800)]:
+        fails.append(f"11 JSON history lost the wall endpoint: {back11.scripts}")
+
+    # 12. text + wire round trip of the delete_line action (the line index
+    #     rides in the shared payload slot, so no .mt1 format change)
+    doc12 = parse("""\
+КОМНАТА 1
+угол 0 0
+угол 1600 0
+угол 1600 1600
+угол 0 1600
+ИГРОК 800 800
+СТЕНА 400 800 1200 800
+СЦЕНАРИЙ
+УСЛОВИЕ ПЕРЕСЁК ЛИНИЯ 0
+ДЕЙСТВИЕ УДАЛИТЬ ЛИНИЮ 4
+""")
+    sc12 = doc12.scripts[0]
+    if sc12.action != SCRIPT_DELETE_LINE or sc12.thing != 4:
+        fails.append(f"12 parse: {sc12}")
+    if doc12.validate():
+        fails.append(f"12 clean delete_line must validate: {doc12.validate()[:2]}")
+    if "ДЕЙСТВИЕ УДАЛИТЬ ЛИНИЮ 4" not in render(doc12):
+        fails.append("12 render lost the delete_line action")
+    dec12 = decode_scripts(encode_scripts([
+        (s.cond, s.target_kind, s.target, s.action, s.obj_type,
+         s.x, s.y, s.thing, s.x2, s.y2) for s in doc12.scripts]))
+    if not dec12 or dec12[0][7] != 4:
+        fails.append(f"12 wire lost the line index: {dec12}")
+    bad12 = SectorMap.from_bytes(doc12.to_bytes())
+    bad12.scripts[0].thing = 999
+    if not any("line 999 out of range" in e for e in bad12.validate()):
+        fails.append("12 out-of-range delete_line must fail validation")
+
+    # 13. delete_script_line deactivates a real linedef without reindexing
+    sm13 = _room()
+    target13 = 2
+    if not sm13.delete_script_line(target13):
+        fails.append("13 delete_script_line returned False on a live line")
+    if sm13.line_blocks(target13):
+        fails.append("13 deleted line must not block")
+    if sm13.linedefs[target13].front >= 0 or sm13.linedefs[target13].back >= 0:
+        fails.append("13 deleted line must have both sides cleared")
+    if sm13.delete_script_line(target13):
+        fails.append("13 second removal must be a no-op")
+    if len(sm13.linedefs) != 4 or len(sm13.sidedefs) != 1:
+        fails.append("13 deletion must not reindex other lines")
+
+    # 14. server executor: crossing the target line deactivates the authored
+    #     line exactly once, with no things, corpses or new geometry.
+    w14 = GameWorld('pve', doc12)
+    pid14 = w14.add_player(1, "P")
+    eid14 = w14.players[pid14]
+    w14.entities.add_component(eid14, Position(100.0, 800.0, 0.0))
+    before14 = w14.game_map.line_blocks(4)
+    w14._script_seed_state(eid14)
+    w14._script_moves[eid14] = [(100.0, 800.0, 100.0, -10.0)]
+    w14._update_scripts()
+    if not before14 or w14.game_map.line_blocks(4):
+        fails.append("14 crossing did not delete the authored line")
+    if len(w14.game_map.linedefs) != 5 or w14.corpses:
+        fails.append("14 deletion must not add geometry or corpses")
+    w14._script_moves[eid14] = []
+    w14.game_map.linedefs[4].front = 0  # pretend a fresh live line
+    w14.game_map.invalidate()
+    w14._update_scripts()
+    # No new crossing this tick: the script must NOT fire, so the line we
+    # just re-armed is still live and still blocks.
+    if not w14.game_map.line_blocks(4):
+        fails.append("14 script must not fire again on a later tick")
+
+    # 15. client prediction reads the loaded MapScript dataclasses (not the
+    #     server's compiled dicts) and derives the same line frame.  The old
+    #     ``sc.get('action')`` raised AttributeError in the game loop as soon
+    #     as a party used a map with a spawn_wall/delete_line script.
+    from types import SimpleNamespace
+    from client.client import GameClient
+    from client.sector_editor import new_room
+    from shared.sector_map import MapScript
+    for action, payload, expect_lines, expect_front in (
+            (SCRIPT_SPAWN_WALL, {'x': 400.0, 'y': 400.0,
+                                 'x2': 600.0, 'y2': 600.0}, 5, 0),
+            (SCRIPT_DELETE_LINE, {'thing': 0}, 4, -1)):
+        sm15 = new_room()
+        sm15.scripts.append(MapScript(cond='cross', target_kind='line',
+                                      target=0, action=action, **payload))
+        fake = SimpleNamespace(
+            sector_map=sm15, player_id=1,
+            network=SimpleNamespace(latest_state=(
+                1, [{'id': 1, 'x': 800.0, 'y': -20.0}], [], [], [], 0, [], [])),
+            _script_wall_prev=(800.0, 20.0),
+            _script_wall_sides={}, _script_wall_fired=set(), bridge=None)
+        GameClient._script_wall_tick(fake)
+        if len(sm15.linedefs) != expect_lines:
+            fails.append(f"15 {action}: client prediction did not run "
+                         f"({len(sm15.linedefs)} lines)")
+        if sm15.linedefs[0].front != expect_front:
+            fails.append(f"15 {action}: authored line untouched by prediction")
+        if fake._script_wall_fired != {0}:
+            fails.append(f"15 {action}: prediction fired-set {fake._script_wall_fired}")
 
     if fails:
         print("FAILS:")

@@ -19,7 +19,8 @@ from shared.components import (
 from shared.map_data import GameMap, TILE
 from shared.sector_map import (
     SectorMap, KEY_BITS, EYE_HEIGHT, ACTOR_HEIGHT,
-    SCRIPT_DELETE, SCRIPT_SPAWN, SCRIPT_SPAWN_WALL, SCRIPT_TARGET_LINE,
+    SCRIPT_DELETE, SCRIPT_DELETE_LINE, SCRIPT_SPAWN, SCRIPT_SPAWN_WALL,
+    SCRIPT_TARGET_LINE,
     SCRIPT_TARGET_SECTOR, LineDef, SideDef, Vertex,
 )
 from shared.combat import (
@@ -297,6 +298,9 @@ class GameWorld:
             elif action == SCRIPT_DELETE:
                 if not 0 <= entry['thing'] < len(things):
                     continue
+            elif action == SCRIPT_DELETE_LINE:
+                if linedefs is None or not 0 <= entry['thing'] < len(linedefs):
+                    continue
             elif action == SCRIPT_SPAWN_WALL:
                 x = float(getattr(sc, 'x', 0.0))
                 y = float(getattr(sc, 'y', 0.0))
@@ -441,6 +445,11 @@ class GameWorld:
                 self._add_item(sc['obj_type'], sc['x'], sc['y'])
         elif sc['action'] == SCRIPT_DELETE:
             self._delete_thing(sc['thing'])
+        elif sc['action'] == SCRIPT_DELETE_LINE:
+            if self.game_map is not None:
+                delete_line = getattr(self.game_map, 'delete_script_line', None)
+                if delete_line is not None:
+                    delete_line(sc['thing'])
         elif sc['action'] == SCRIPT_SPAWN_WALL:
             if self.game_map is not None:
                 self.game_map.spawn_script_wall(sc)

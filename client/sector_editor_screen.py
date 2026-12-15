@@ -23,8 +23,9 @@ from client.ui_layout import clip_tail, ellipsize, fit_width, layout_row
 from shared import text_map
 from shared.sector_map import (
     KEY_LOCK_BY_ITEM, PORTAL_EXIT_AUTO, PORTAL_EXIT_BACK, PORTAL_EXIT_FRONT,
-    SCRIPT_DELETE, SCRIPT_SPAWN, SCRIPT_SPAWN_TYPES, SCRIPT_TARGET_LINE,
-    SCRIPT_TARGET_SECTOR, MapScript, SectorMap,
+    SCRIPT_DELETE, SCRIPT_DELETE_LINE, SCRIPT_SPAWN, SCRIPT_SPAWN_TYPES,
+    SCRIPT_SPAWN_WALL, SCRIPT_TARGET_LINE, SCRIPT_TARGET_SECTOR, MapScript,
+    SectorMap,
 )
 from shared.text_map import WALL_TEXTURE_ORDER
 
@@ -117,6 +118,7 @@ SCRIPT_BUTTON_LABELS = {
     "sc_add_spawn": "+ заспавнить",
     "sc_add_delete": "+ удалить",
     "sc_add_wall": "+ заспавнить стену",
+    "sc_add_unwall": "- удалить линию",
     "sc_type_prev": "< тип",
     "sc_type_next": "тип >",
     "sc_pick": "Цель",
@@ -126,11 +128,15 @@ SCRIPT_BUTTON_LABELS = {
 }
 SCRIPT_BUTTON_ROWS = (
     ("sc_add_cond", "sc_line", "sc_sector"),
-    ("sc_add_spawn", "sc_add_delete", "sc_add_wall"),
+    ("sc_add_spawn", "sc_add_delete"),
+    # spawn and removal of a line sit next to each other: one adds a wall at
+    # runtime, the other deactivates an authored linedef.
+    ("sc_add_wall", "sc_add_unwall"),
     ("sc_type_prev", "sc_type_next"),
     ("sc_pick", "sc_point", "sc_del", "sc_close"),
 )
-SCRIPT_PICK_MODES = {"sc_pick": "target", "sc_point": "point"}
+SCRIPT_PICK_MODES = {"sc_pick": "target", "sc_point": "point",
+                     "sc_add_wall": "wall", "sc_add_unwall": "line_del"}
 
 
 class SectorEditorScreen:
@@ -968,6 +974,9 @@ class SectorEditorScreen:
             else:
                 p2 = "-> вторая точка не выбрана"
             action = f"стена {p1} {p2}"
+        elif sc.action == SCRIPT_DELETE_LINE:
+            action = (f"удалить линию {sc.thing}"
+                      if sc.thing >= 0 else "линия не выбрана")
         else:
             action = (f"удалить вещь {sc.thing}"
                       if sc.thing >= 0 else "вещь не выбрана")
@@ -1062,6 +1071,16 @@ class SectorEditorScreen:
             self._script_pick = "point"
             self.status = self._script_status()
             return
+        if key == "sc_add_unwall":
+            if self._script_draft is None:
+                self._script_draft = MapScript(target=-1)
+            self._script_draft.action = SCRIPT_DELETE_LINE
+            self._script_draft.thing = -1
+            self._script_point_ready = False
+            self._script_wall_step = 0
+            self._script_pick = "line_del"
+            self.status = self._script_status()
+            return
         if key == "sc_type_prev":
             self._script_set_type(self._script_type_i - 1)
             return
@@ -1101,6 +1120,9 @@ class SectorEditorScreen:
         elif sc.action == SCRIPT_DELETE and sc.thing < 0:
             self.status = "Сценарий: вещь для удаления не выбрана"
             return
+        elif sc.action == SCRIPT_DELETE_LINE and sc.thing < 0:
+            self.status = "Сценарий: линия для удаления не выбрана"
+            return
         err = self.editor.add_script(sc)
         if err:
             self.status = "Сценарий: " + err
@@ -1138,7 +1160,13 @@ class SectorEditorScreen:
                     or (sc.action == SCRIPT_DELETE and sc.thing >= 0):
                 self._script_try_commit()
             return True
-        if sc.action == SCRIPT_DELETE:
+        if self._script_pick == "line_del":
+            li = self._pick_line(wx, wy)
+            if li is None:
+                self.status = "Сценарий: кликните по линии"
+                return True
+            sc.thing = li
+        elif sc.action == SCRIPT_DELETE:
             ti = self._pick_thing(wx, wy)
             if ti is None:
                 self.status = "Сценарий: кликните по вещи"
@@ -1744,6 +1772,10 @@ class SectorEditorScreen:
             kind = "Л" if sc.target_kind == SCRIPT_TARGET_LINE else "С"
             if sc.action == SCRIPT_SPAWN:
                 action = f"{sc.obj_type} @{self._fmt_num(sc.x)},{self._fmt_num(sc.y)}"
+            elif sc.action == SCRIPT_SPAWN_WALL:
+                action = "стена"
+            elif sc.action == SCRIPT_DELETE_LINE:
+                action = f"- линия {sc.thing}"
             else:
                 action = f"- вещь {sc.thing}"
             row = f"{idx}: пересёк {kind}{sc.target} -> {action}"

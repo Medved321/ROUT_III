@@ -32,6 +32,10 @@ SCRIPT_TARGET_SECTOR = "sector"
 SCRIPT_SPAWN = "spawn"
 SCRIPT_DELETE = "delete"
 SCRIPT_SPAWN_WALL = "spawn_wall"
+# Symmetric to spawn_wall: deactivate an authored linedef at runtime.  The
+# target line index lives in ``MapScript.thing`` (the payload slot shared by
+# every non-spawn action, so the .mt1/.mts record does not grow).
+SCRIPT_DELETE_LINE = "delete_line"
 
 # Types a scenario may spawn. Mirror of the keys of ``server.game_data``
 # ``ENEMY_DB`` / ``ITEM_DB``; duplicated here because the shared model must
@@ -241,7 +245,8 @@ class MapScript:
     """One authored condition/action pair attached to a sector map.
 
     ``target`` is an index into ``linedefs`` or ``sectors`` (per
-    ``target_kind``); ``thing`` is an index into ``things`` for ``delete``.
+    ``target_kind``); ``thing`` is an index into ``things`` for ``delete``
+    or into ``linedefs`` for ``delete_line``.
     ``obj_type``/``x``/``y`` describe a ``spawn``. Unused fields keep
     harmless defaults so a partially authored draft is still serializable.
     """
@@ -255,7 +260,8 @@ class MapScript:
     y: float = 0.0
     thing: int = -1
     # spawn_wall: world endpoints of the one-sided wall segment (x2/y2 are
-    # only meaningful when action == SCRIPT_SPAWN_WALL).
+    # only meaningful when action == SCRIPT_SPAWN_WALL).  They ride along in
+    # the JSON history too, or undo would silently turn a wall into a point.
     x2: float = 0.0
     y2: float = 0.0
 
@@ -361,7 +367,7 @@ class SectorMap:
             ],
             "scripts": [
                 [s.cond, s.target_kind, s.target, s.action, s.obj_type,
-                 s.x, s.y, s.thing] for s in self.scripts
+                 s.x, s.y, s.thing, s.x2, s.y2] for s in self.scripts
             ],
         }
 
@@ -400,7 +406,9 @@ class SectorMap:
             ]
             scripts = [
                 MapScript(str(s[0]), str(s[1]), int(s[2]), str(s[3]),
-                          str(s[4]), float(s[5]), float(s[6]), int(s[7]))
+                          str(s[4]), float(s[5]), float(s[6]), int(s[7]),
+                          float(s[8]) if len(s) > 8 else 0.0,
+                          float(s[9]) if len(s) > 9 else 0.0)
                 for s in data.get("scripts", [])
             ]
         except (KeyError, IndexError, TypeError, ValueError) as exc:
@@ -737,6 +745,10 @@ class SectorMap:
                 if not 0 <= sc.thing < len(self.things):
                     errs.append(
                         f"script {i}: thing {sc.thing} out of range")
+            elif sc.action == SCRIPT_DELETE_LINE:
+                if not 0 <= sc.thing < len(self.linedefs):
+                    errs.append(
+                        f"script {i}: line {sc.thing} out of range")
             elif sc.action == SCRIPT_SPAWN_WALL:
                 if not (math.isfinite(sc.x) and math.isfinite(sc.y)
                         and math.isfinite(sc.x2) and math.isfinite(sc.y2)):
@@ -773,16 +785,26 @@ class SectorMap:
         self._blocking = None  # passability depends on flags and floor heights
         self._reject = None    # REJECT is built from geometry + blocking set
 
-    def spawn_script_wall(self, sc: dict) -> int | None:
+    def spawn_script_wall(self, sc) -> int | None:
         """Insert a one-sided wall segment authored by a ``spawn_wall`` script.
+
+        Accepts both the server's enriched dict and the client's ``MapScript``
+        (the map data itself): prediction reads authored records straight from
+        the loaded map, while the server passes a compiled record carrying
+        ``script_index``.  One normalizer keeps the two paths from diverging.
 
         Returns the new linedef index, or ``None`` when the wall is degenerate
         or has no host sector (a wall must sit on an ordinary sector floor).
         The linedef carries ``origin_script`` so a later script edit can find
         the walls a script owns; it is runtime-only and never serialized.
         """
-        x1, y1 = sc['x'], sc['y']
-        x2, y2 = sc.get('x2', 0.0), sc.get('y2', 0.0)
+        if isinstance(sc, dict):
+            get = sc.get
+        else:
+            def get(key, default=None):
+                return getattr(sc, key, default)
+        x1, y1 = get('x', 0.0), get('y', 0.0)
+        x2, y2 = get('x2', 0.0), get('y2', 0.0)
         if (x1, y1) == (x2, y2):
             return None
         mid_x, mid_y = (x1 + x2) * 0.5, (y1 + y2) * 0.5
@@ -798,7 +820,7 @@ class SectorMap:
         self.verts.append(Vertex(x1, y1))
         self.verts.append(Vertex(x2, y2))
         ld = LineDef(v1=v1, v2=v2, front=front, back=-1,
-                     origin_script=sc.get('script_index', -1))
+                     origin_script=get('script_index', -1))
         self.linedefs.append(ld)
         self.invalidate()
         return len(self.linedefs) - 1
@@ -814,6 +836,25 @@ class SectorMap:
         if count:
             self.invalidate()
         return count
+
+    def delete_script_line(self, li: int) -> bool:
+        """Deactivate an authored linedef at runtime (a ``delete_line`` action).
+
+        Both sidedefs are cleared, which is the same representation a removed
+        script-spawned wall uses: ``line_blocks`` sees no geometry, the BSP and
+        the flat polygon builder drop the edge, and no additional sidedef or
+        vertex is allocated.  The indexed record stays in place so every other
+        linedef/sector/thing reference keeps its index for the rest of the
+        party.  Returns ``True`` when a live line was actually deactivated.
+        """
+        if not 0 <= li < len(self.linedefs):
+            return False
+        ld = self.linedefs[li]
+        if ld.front < 0 and ld.back < 0:
+            return False
+        ld.front = ld.back = -1
+        self.invalidate()
+        return True
 
     @staticmethod
     def script_frame(frame: tuple, x: float, y: float) -> int:

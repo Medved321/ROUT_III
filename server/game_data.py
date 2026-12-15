@@ -328,13 +328,21 @@ SPAWN_POOL = [
 # ``spd_frames`` is the authored px/frame@60 speed; runtime speed is derived
 # from it with the active tick rate, so the default table stays intact.
 RANGED_DB = {
+    'soldier':    {'proj': True, 'dmg': 8,  'cd': 1800, 'spd_frames': 10.0, 'spd': fps60_per_tick(10.0), 'cone': 0.04, 'n': 1},
     'shotgunguy': {'proj': True, 'dmg': 15, 'cd': 2000, 'spd_frames': 9.0,  'spd': ENEMY_PROJ_SPEED, 'cone': 0.10, 'n': 6},
+    'chaingunner':{'proj': True, 'dmg': 8,  'cd': 800,  'spd_frames': 11.0, 'spd': fps60_per_tick(11.0), 'cone': 0.05, 'n': 2},
     'imp':        {'proj': True, 'dmg': 12, 'cd': 1500, 'spd_frames': 7.0,  'spd': fps60_per_tick(7.0), 'cone': 0.06, 'n': 1},
     'hell_knight':{'proj': True, 'dmg': 20, 'cd': 2000, 'spd_frames': 8.0,  'spd': fps60_per_tick(8.0), 'cone': 0.05, 'n': 1},
     'revenant':   {'proj': True, 'dmg': 15, 'cd': 2200, 'spd_frames': 6.0,  'spd': fps60_per_tick(6.0), 'cone': 0.04, 'n': 2},
+    'pain_elemental': {'proj': True, 'dmg': 12, 'cd': 2000, 'spd_frames': 6.0, 'spd': fps60_per_tick(6.0), 'cone': 0.04, 'n': 1},
+    'arachnotron':{'proj': True, 'dmg': 10, 'cd': 1100, 'spd_frames': 9.0,  'spd': fps60_per_tick(9.0), 'cone': 0.04, 'n': 2},
+    'archvile':   {'proj': True, 'dmg': 20, 'cd': 1800, 'spd_frames': 7.0,  'spd': fps60_per_tick(7.0), 'cone': 0.04, 'n': 1},
     'mancubus':   {'proj': True, 'dmg': 15, 'cd': 2000, 'spd_frames': 8.0,  'spd': fps60_per_tick(8.0), 'cone': 0.10, 'n': 6},
     'cacodemon':  {'proj': True, 'dmg': 10, 'cd': 1500, 'spd_frames': 8.0,  'spd': fps60_per_tick(8.0), 'cone': 0.05, 'n': 1},
+    'healer':     {'proj': True, 'dmg': 5,  'cd': 2000, 'spd_frames': 7.0,  'spd': fps60_per_tick(7.0), 'cone': 0.05, 'n': 1},
+    'artillery':  {'proj': True, 'dmg': 30, 'cd': 3000, 'spd_frames': 5.0,  'spd': fps60_per_tick(5.0), 'cone': 0.03, 'n': 1},
     'boss_baron': {'proj': True, 'dmg': 25, 'cd': 2500, 'spd_frames': 8.0,  'spd': fps60_per_tick(8.0), 'cone': 0.06, 'n': 2},
+    'boss_cyber': {'proj': True, 'dmg': 40, 'cd': 1800, 'spd_frames': 6.0,  'spd': fps60_per_tick(6.0), 'cone': 0.04, 'n': 1},
     'boss_spider':{'proj': True, 'dmg': 20, 'cd': 900,  'spd_frames': 10.0, 'spd': fps60_per_tick(10.0), 'cone': 0.03, 'n': 1},
 }
 
