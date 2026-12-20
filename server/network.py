@@ -28,6 +28,7 @@ RELIABLE_INNER = frozenset({
     PacketType.LEAVE_PARTY,
     PacketType.FIRE,
     PacketType.PLAYER_RESPAWN,
+    PacketType.SPAWN_BOT,
 })
 
 # Hard ceiling on how many peer addresses the server will remember at once.
@@ -71,6 +72,7 @@ class ServerNetwork:
         self._on_file_complete_callback = None
         self._on_fire_callback = None
         self._on_respawn_callback = None
+        self._on_spawn_bot_callback = None
         # Addresses that produced a connection-reset / port-unreachable error:
         # they get no more traffic and their sessions are removed next tick.
         self.unreachable: set[tuple[str, int]] = set()
@@ -116,6 +118,9 @@ class ServerNetwork:
 
     def on_respawn(self, callback):
         self._on_respawn_callback = callback
+
+    def on_spawn_bot(self, callback):
+        self._on_spawn_bot_callback = callback
 
     async def start(self) -> None:
         loop = asyncio.get_running_loop()
@@ -273,6 +278,13 @@ class ServerNetwork:
             self._handle_fire(addr, payload)
         elif inner == PacketType.PLAYER_RESPAWN:
             self._with_session(addr, self._on_respawn_callback)
+        elif inner == PacketType.SPAWN_BOT:
+            self._with_session(addr, self._on_spawn_bot_callback)
+
+    def allocate_player_id(self) -> int:
+        pid = self._next_player_id
+        self._next_player_id += 1
+        return pid
 
     def _get_session(self, addr: tuple[str, int]) -> PlayerSession | None:
         return self.players.get(addr)

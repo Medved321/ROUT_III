@@ -284,6 +284,13 @@ class NetworkClient:
             PacketType.PLAYER_RESPAWN, encode_player_respawn()
         )
 
+    def send_spawn_bot(self) -> None:
+        """Reliable request: spawn one bot in the current PvP party."""
+        if self.state != "game" or self._endpoint is None:
+            return
+        from shared.protocol import encode_spawn_bot
+        self._endpoint.send_reliable(PacketType.SPAWN_BOT, encode_spawn_bot())
+
     def connection_made(self, transport) -> None:
         self.transport = transport
 

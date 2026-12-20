@@ -91,6 +91,7 @@ class GameServer:
         self.network.on_file_complete(self._on_file_complete)
         self.network.on_fire(self._on_player_fire)
         self.network.on_respawn(self._on_player_respawn)
+        self.network.on_spawn_bot(self._on_spawn_bot)
 
         await self.network.start()
         logger.info(f"Game server started, tick rate: {self.tick_rate}")
@@ -183,7 +184,10 @@ class GameServer:
             impacts = w.get_impact_states()
             items = w.get_item_states()
             doors = w.get_door_states()
-            addresses = [s.address for s in party.members.values()]
+            addresses = [
+                s.address for s in party.members.values()
+                if not s.is_bot
+            ]
             self.network.broadcast_world_state(
                 addresses, w.tick, players, enemies, bullets, corpses,
                 party.mode, impacts, items, doors, w.get_match_state(),
@@ -441,6 +445,20 @@ class GameServer:
         if party is None:
             return
         party.world.respawn_player(session.player_id)
+
+    def _on_spawn_bot(self, session: PlayerSession) -> None:
+        party = self.lobby.find_party_of(session)
+        if party is None or party.mode != 'pvp':
+            return
+        if len(party.members) >= MAX_PARTY_MEMBERS:
+            return
+        bot_id = self.network.allocate_player_id()
+        name = f"BOT {bot_id}"
+        bot = PlayerSession(bot_id, name, ("bot", 0), is_bot=True)
+        party.add_bot_member(bot)
+        party.world.bot_ids.add(bot_id)
+        logger.info(f"Spawned bot {name} (id={bot_id}) in party {party.id}")
+        self._broadcast_lobby()
 
     def _apply_input(
         self, world: GameWorld, entity_id: int, session: PlayerSession,

@@ -97,8 +97,6 @@ class RenderBridge:
         if scale is not None:
             gs.render_scale = scale
         gs.start_hp = 200
-        gs.fog_enabled = False
-        gs.fog_density = const.FOG_DENSITY_DEFAULT
         texture_gen.gen_textures()
         # impact signature (shot id, cell, type) -> dedupe across broadcasts.
         # Server-shot ids are monotonic, so back-to-back hits on the same

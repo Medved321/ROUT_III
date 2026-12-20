@@ -90,6 +90,7 @@ class InputHandler:
         self.dash_pressed: bool = False  # fresh dash key press this frame (one dash)
         self.jump_pressed: bool = False  # fresh jump key press this frame
         self._use_key: bool = False      # "use" key (E) held: opens a door
+        self.spawn_bot_pressed: bool = False  # press key 'ъ' to spawn a PvP bot
         self.weapon_id: int = 1  # index into WPN (0=chainsaw ... 5=SSG)
         self.quit_requested: bool = False
         self.pause_requested: bool = False
@@ -189,6 +190,7 @@ class InputHandler:
         self.dash_pressed = False
         self.jump_pressed = False
         self._use_key = False
+        self.spawn_bot_pressed = False
         self.pause_requested = False
         self.window_events.clear()
 
@@ -272,6 +274,8 @@ class InputHandler:
                     and event.button == 1:
                 self.shoot = True
                 self.shoot_pressed = True
+            elif event.type == pygame.KEYDOWN and event.unicode.lower() == 'ъ':
+                self.spawn_bot_pressed = True
             elif event.type == pygame.KEYDOWN and event.key in (
                 pygame.K_1, pygame.K_2, pygame.K_3, pygame.K_4, pygame.K_5, pygame.K_6
             ):

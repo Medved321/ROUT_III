@@ -1370,6 +1370,8 @@ class GameClient:
         if self.input_handler.jump_pressed:
             self.input_handler.jump_pressed = False
             self._jump_pending = True
+        if getattr(self.input_handler, 'spawn_bot_pressed', False) and self.network.state == "game":
+            self.network.send_spawn_bot()
 
         now = time.monotonic()
         rate = self.network.tick_rate
@@ -1383,10 +1385,11 @@ class GameClient:
         # Pitch is local view state, so it is applied the same way, but it is
         # clamped: past the limit the world would shear into a smear, and there
         # is no geometry behind the camera to show anyway.
-        if self.input_handler.pitch_delta:
+        pitch_delta = getattr(self.input_handler, 'pitch_delta', 0.0)
+        if pitch_delta:
             self.local_pitch = max(
                 -PITCH_CLAMP,
-                min(PITCH_CLAMP, self.local_pitch + self.input_handler.pitch_delta),
+                min(PITCH_CLAMP, self.local_pitch + pitch_delta),
             )
 
         # Fire tempo uses the shared tick cooldown (converted to seconds) plus

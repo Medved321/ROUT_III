@@ -40,6 +40,7 @@ class PlayerSession:
     sequence: int = 0
     last_received_seq: int = 0
     last_create_request: int = 0
+    is_bot: bool = False
 
     def next_sequence(self) -> int:
         self.sequence = (self.sequence + 1) & 0xFFFF

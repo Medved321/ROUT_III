@@ -29,7 +29,8 @@ from shared.combat import (
     validate_tick_rate,
 )
 from server.game_data import (
-    PLAYER_RADIUS, PLAYER_MAX_HP, ENEMY_DB, ENEMY_RADIUS,
+    PLAYER_RADIUS, PLAYER_MAX_HP, MOVE_SPEED_PX, DASH_SPEED_MULT,
+    HASTE_SPEED_MULT, ENEMY_DB, ENEMY_RADIUS,
     ENEMY_DETECT_RANGE, ENEMY_ALERT_AOE, ENEMY_MELEE_COOLDOWN,
     MELEE_RANGE, SPAWN_POOL, EXIT_RADIUS,
     MAX_PLAYER_PROJ, MAX_ENEMY_PROJ, MAX_IMPACTS,
@@ -96,6 +97,11 @@ def _turn_toward(current: float, target: float, max_step: float) -> float:
     elif diff < -max_step:
         diff = -max_step
     return current + diff
+
+
+def _angle_diff_signed(target: float, current: float) -> float:
+    """Shortest signed turn from ``current`` to ``target``."""
+    return (target - current + math.pi) % math.tau - math.pi
 
 
 class GameWorld:
@@ -178,6 +184,11 @@ class GameWorld:
         self._use_held: dict[int, bool] = {}
         # Last "use" decision per player_id, for the advisory snapshot byte.
         self._use_reason: dict[int, int] = {}
+        # Bot player IDs (server-controlled).  No network session owns them.
+        self.bot_ids: set[int] = set()
+        self._bot_respawn: dict[int, int] = {}
+        self._bot_fire_seq: dict[int, int] = {}
+        self._bot_ai: dict[int, dict] = {}
         self._init_doors()
 
         # Linear portals: a symmetric pair of linedefs of any sidedness.  The map is
@@ -1092,6 +1103,7 @@ class GameWorld:
         # Doors first: their open/shut state decides what movement, sight,
         # hitscans and projectiles may pass this tick.
         self._update_doors()
+        self._update_bots()
         self._apply_movement()
         # After the movement whose sub-steps decide crossings, so a line is
         # fired from the swept path, not from the position at the end of the
@@ -1116,6 +1128,176 @@ class GameWorld:
         # the wave until a player's death brings the whole level back.  The
         # snapshot hides it meanwhile (get_enemy_states reports live entries
         # and death animations only).
+
+    # ------------------------------------------------------------------
+    #  Bot AI (server-controlled PvP players)
+    # ------------------------------------------------------------------
+    def _update_bots(self) -> None:
+        if self.mode != 'pvp' or not self.bot_ids:
+            return
+        # Import locally to avoid a module-level cycle.
+        from server.weapons import handle_shoot, apply_weapon_switch
+
+        dead: list[int] = []
+        for bot_id in list(self.bot_ids):
+            eid = self.players.get(bot_id)
+            if eid is None:
+                dead.append(bot_id)
+                continue
+            pos = self.entities.get_component(eid, Position)
+            rot = self.entities.get_component(eid, Rotation)
+            vel = self.entities.get_component(eid, Velocity)
+            hp = self.entities.get_component(eid, Health)
+            pl = self.entities.get_component(eid, Player)
+            wp = self.entities.get_component(eid, WeaponComponent)
+            dash = self.entities.get_component(eid, Dash)
+            if not (pos and rot and vel and hp and pl and wp):
+                continue
+
+            # Dead bot: auto-respawn after a short delay.
+            if pl.state == 1 or hp.value <= 0:
+                t = self._bot_respawn.get(bot_id, 0) - 1
+                self._bot_respawn[bot_id] = t
+                if t <= 0:
+                    self._respawn_player(eid)
+                    self._bot_respawn.pop(bot_id, None)
+                vel.dx = vel.dy = 0.0
+                continue
+
+            ai = self._bot_ai.setdefault(bot_id, {
+                'strafe': random.choice((-1, 1)),
+                'strafe_t': 0,
+                'think_t': 0,
+                'jump_t': 0,
+            })
+            ai['think_t'] -= 1
+            ai['strafe_t'] -= 1
+            ai['jump_t'] = max(0, ai['jump_t'] - 1)
+            if ai['strafe_t'] <= 0:
+                ai['strafe'] = random.choice((-1, 1))
+                ai['strafe_t'] = random.randint(20, 60)
+
+            # Pick a target: nearest living player that is not this bot.
+            target = None
+            best_d2 = 1e18
+            for other_id, other_eid in self.players.items():
+                if other_id == bot_id:
+                    continue
+                ohp = self.entities.get_component(other_eid, Health)
+                opos = self.entities.get_component(other_eid, Position)
+                opl = self.entities.get_component(other_eid, Player)
+                if not (ohp and opos and opl) or ohp.value <= 0 or opl.state == 1:
+                    continue
+                d2 = (opos.x - pos.x) * (opos.x - pos.x) + (opos.y - pos.y) * (opos.y - pos.y)
+                if d2 < best_d2:
+                    best_d2 = d2
+                    target = (other_id, other_eid, opos, ohp)
+
+            move_x = 0
+            move_y = 0
+            want_shoot = False
+            if target is None:
+                # Wander a bit.
+                if ai['think_t'] <= 0:
+                    ai['wander'] = random.uniform(0.0, math.tau)
+                    ai['think_t'] = random.randint(20, 50)
+                wander = ai.get('wander', rot.angle)
+                rot.angle = normalize_angle(rot.angle + _angle_diff_signed(wander, rot.angle) * 0.08)
+                move_x = 1
+            else:
+                _, _, tpos, _ = target
+                dx = tpos.x - pos.x
+                dy = tpos.y - pos.y
+                dist = math.hypot(dx, dy)
+                aim = math.atan2(dy, dx)
+                # Smooth aim toward target (smart but not perfect).
+                diff = _angle_diff_signed(aim, rot.angle)
+                rot.angle = normalize_angle(rot.angle + max(-0.18, min(0.18, diff)))
+
+                has_los = self.has_los_px(pos.x, pos.y, tpos.x, tpos.y,
+                                          pos.z + EYE_HEIGHT, tpos.z + EYE_HEIGHT)
+
+                # Choose a reasonable weapon the bot owns.  Rifle at range,
+                # shotgun/SSG up close; never arm the BFG just because a target
+                # is far away -- one bot would erase a whole party in a shot.
+                desired = 2
+                if dist > 520:
+                    desired = 3  # RIFLE
+                elif dist < 150 and 5 in wp.owned:
+                    desired = 5  # SSG
+                if desired in wp.owned:
+                    apply_weapon_switch(self, eid, desired)
+
+                if dist > 320:
+                    move_x = 1
+                    move_y = ai['strafe'] * 0.5
+                elif dist < 180:
+                    move_x = -1
+                    move_y = ai['strafe']
+                else:
+                    move_x = 0
+                    move_y = ai['strafe']
+
+                # If blocked by wall while trying to move forward, strafe harder / turn.
+                nx = pos.x + math.cos(rot.angle) * 28.0 * (1 if move_x >= 0 else -1)
+                ny = pos.y + math.sin(rot.angle) * 28.0 * (1 if move_x >= 0 else -1)
+                if move_x != 0 and not self.can_move_px(nx, ny, PLAYER_RADIUS):
+                    move_y = ai['strafe'] if ai['strafe'] else 1
+                    move_x = 0
+                    if ai['strafe_t'] <= 5:
+                        ai['strafe'] *= -1
+                        ai['strafe_t'] = 20
+
+                # Shoot when roughly aimed and visible.
+                aim_err = abs(_angle_diff_signed(aim, rot.angle))
+                if has_los and aim_err < 0.18 and dist < 1100:
+                    want_shoot = True
+
+                # Occasional dash to close distance.
+                if dash is not None and dash.cooldown <= 0 and has_los and 260 < dist < 650 and aim_err < 0.35:
+                    dash.ticks = self.dash_ticks
+                    dash.cooldown = self.dash_cooldown_ticks
+
+            # Apply movement through velocity (same path as human players).
+            cos_a = math.cos(rot.angle)
+            sin_a = math.sin(rot.angle)
+            spd = MOVE_SPEED_PX * self.tick_interval
+            dashing = dash is not None and dash.ticks > 0
+            if dashing:
+                spd *= DASH_SPEED_MULT
+            else:
+                pu = self.entities.get_component(eid, Powerup)
+                if pu is not None and pu.kind == 'HASTE':
+                    spd *= HASTE_SPEED_MULT
+            # Clamp/normalize bot move vector.
+            mx = -1.0 if move_x < 0 else 1.0 if move_x > 0 else 0.0
+            my = -1.0 if move_y < 0 else 1.0 if move_y > 0 else 0.0
+            if mx and my:
+                inv = 0.70710678
+                mx *= inv
+                my *= inv
+            vel.dx = (mx * cos_a - my * sin_a) * spd
+            vel.dy = (mx * sin_a + my * cos_a) * spd
+
+            # Fire intent (server-authoritative).
+            if want_shoot and wp.fire_cooldown <= 0:
+                # ensure ammo; give a small refill if empty so bot stays active
+                ammo_key = WPN[wp.current]['a']
+                if ammo_key and wp.ammo.get(ammo_key, 0) <= 0:
+                    wp.ammo[ammo_key] = 20
+                seq = self._bot_fire_seq.get(bot_id, 0) + 1
+                self._bot_fire_seq[bot_id] = seq
+                result = handle_shoot(self, eid, tick_rate=self.tick_rate)
+                if result.fired:
+                    # mark shooting state briefly for visuals
+                    pl.state = 2
+
+        for bot_id in dead:
+            self.bot_ids.discard(bot_id)
+            self._bot_respawn.pop(bot_id, None)
+            self._bot_fire_seq.pop(bot_id, None)
+            self._bot_ai.pop(bot_id, None)
+
 
     # ------------------------------------------------------------------
     #  Movement (smooth per-axis sliding, ROUT_II_III model)

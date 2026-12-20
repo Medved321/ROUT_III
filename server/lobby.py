@@ -24,6 +24,14 @@ class Party:
         session.party_id = self.id
         return entity_id
 
+    def add_bot_member(self, bot: PlayerSession) -> int:
+        """Add a server-controlled bot player to the party."""
+        entity_id = self.world.add_player(bot.player_id, bot.name)
+        self.members[bot.player_id] = bot
+        bot.party_id = self.id
+        bot.entity_id = entity_id
+        return entity_id
+
     def remove_member(self, session: PlayerSession) -> None:
         self.world.remove_player(session.player_id)
         self.members.pop(session.player_id, None)
@@ -33,7 +41,9 @@ class Party:
         return session.player_id in self.members
 
     def is_empty(self) -> bool:
-        return len(self.members) == 0
+        # A bot is not a network peer: it cannot keep a party alive after the
+        # last human leaves, otherwise its world would tick forever in memory.
+        return not any(not s.is_bot for s in self.members.values())
 
     def update(self) -> None:
         self.world.update()
@@ -97,6 +107,7 @@ class Lobby:
             players = [
                 {"id": session.player_id, "name": session.name}
                 for session in party.members.values()
+                if not session.is_bot
             ]
             snapshot.append({
                 "id": party.id, "name": party.name, "mode": party.mode,

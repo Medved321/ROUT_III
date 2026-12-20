@@ -32,6 +32,8 @@ DEFAULTS: dict = {
     "quality_tier": 0,
     "show_minimap": True,
     "show_crosshair": True,
+    "fog_enabled": True,
+    "fog_density": 90,
     # Touch overlay (phone mode). Sizes are multipliers of the authored stick
     # and button sizes, so the layout keeps the same share of the screen at any
     # device resolution; see ``client/touch_controls.py``.
@@ -112,6 +114,9 @@ SPEC: list[dict] = [
      "kind": "int", "min": 0, "max": 3, "step": 1},
     {"key": "show_minimap", "label": "Мини-карта", "kind": "bool"},
     {"key": "show_crosshair", "label": "Прицел", "kind": "bool"},
+    {"key": "fog_enabled", "label": "Туман", "kind": "bool"},
+    {"key": "fog_density", "label": "Плотность тумана",
+     "kind": "int", "min": 20, "max": 180, "step": 10},
     {"key": "fps_cap", "label": "Лимит FPS",
      "kind": "int", "min": 30, "max": 240, "step": 30},
     {"key": "sfx_vol", "label": "Громкость звука",
@@ -471,6 +476,8 @@ class Settings:
         gs.view_dist = int(self.get("view_dist"))
         gs.show_minimap = bool(self.get("show_minimap"))
         gs.show_crosshair = bool(self.get("show_crosshair"))
+        gs.fog_enabled = bool(self.get("fog_enabled"))
+        gs.fog_density = int(self.get("fog_density"))
 
         scale = max(1, int(self.get("render_scale")))
         const.SCALE = scale

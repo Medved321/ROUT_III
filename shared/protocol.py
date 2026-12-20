@@ -94,6 +94,9 @@ class PacketType(IntEnum):
     # auto-respawns, so the client asks for it explicitly; a reliable channel
     # means the click survives a lost datagram (match-end design D4).
     PLAYER_RESPAWN = 0x28
+    # Reliable "spawn one PvP bot" request (C -> S, empty body). The server
+    # creates a bot player in the sender's PvP party.
+    SPAWN_BOT = 0x29
 
 
 # Action intent bits carried by the PLAYER_INPUT `flags` byte. A bitfield
@@ -635,6 +638,14 @@ def encode_player_respawn() -> bytes:
 
 
 def decode_player_respawn(data: bytes) -> None:
+    return None
+
+
+def encode_spawn_bot() -> bytes:
+    return b""
+
+
+def decode_spawn_bot(data: bytes) -> None:
     return None
 
 

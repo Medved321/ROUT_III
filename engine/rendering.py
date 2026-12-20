@@ -1244,6 +1244,9 @@ def render(vh=None, vy=None):
                 continue
             try:
                 br = max(0, 255 - int(rd * 0.25))
+                # Side shading: Y-facing walls are dimmer, giving depth cues.
+                if side == 1:
+                    br = (br * 5) // 7
                 # Animated textures (blinking lights)
                 if tile in ('E', 'K', 'S', 'L'):
                     pulse = math.sin(curr_t * 0.005 + cur_tx + cur_ty) * 0.3 + 0.7
@@ -1256,6 +1259,8 @@ def render(vh=None, vy=None):
                                 f"wall column blit failed for tile {tile!r} "
                                 f"({exc!r}); column filled grey")
                 br = max(0, 255 - int(rd * 0.25))
+                if side == 1:
+                    br = (br * 5) // 7
                 bx_, bw_ = _frame_column_span(i, NC, iw_f)
                 ft_, fb_ = _frame_ys(draw_y, draw_y + wh, _RH, ih_f)
                 if ft_ < fb_:
@@ -2283,13 +2288,21 @@ def render(vh=None, vy=None):
     if gs.show_crosshair:
         ch_x, ch_y = const.W // 2, const.H // 2
         ch_col = (255, 255, 255)
+        outline = (0, 0, 0)
         ch_arm = ui_px(10)
         ch_gap = ui_px(3)
-        ch_w = ui_px(2)
-        pygame.draw.line(gs.screen, ch_col, (ch_x - ch_arm, ch_y), (ch_x - ch_gap, ch_y), ch_w)
-        pygame.draw.line(gs.screen, ch_col, (ch_x + ch_gap, ch_y), (ch_x + ch_arm, ch_y), ch_w)
-        pygame.draw.line(gs.screen, ch_col, (ch_x, ch_y - ch_arm), (ch_x, ch_y - ch_gap), ch_w)
-        pygame.draw.line(gs.screen, ch_col, (ch_x, ch_y + ch_gap), (ch_x, ch_y + ch_arm), ch_w)
+        ch_w = max(2, ui_px(2))
+        out_w = ch_w + max(2, ui_px(2))
+        arms = [
+            ((ch_x - ch_arm, ch_y), (ch_x - ch_gap, ch_y)),
+            ((ch_x + ch_gap, ch_y), (ch_x + ch_arm, ch_y)),
+            ((ch_x, ch_y - ch_arm), (ch_x, ch_y - ch_gap)),
+            ((ch_x, ch_y + ch_gap), (ch_x, ch_y + ch_arm)),
+        ]
+        for a, b in arms:
+            pygame.draw.line(gs.screen, outline, a, b, out_w)
+        for a, b in arms:
+            pygame.draw.line(gs.screen, ch_col, a, b, ch_w)
 
     # Advisory "you need a key" banner: the client arms it only for a short
     # spell after a "use" press (the server keeps the last refusal in the
