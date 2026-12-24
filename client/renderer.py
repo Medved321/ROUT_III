@@ -46,7 +46,7 @@ def normalize_size(width, height) -> tuple[int, int]:
 
 
 class Renderer:
-    def __init__(self, size=None, fullscreen: bool | None = None):
+    def __init__(self, size=None, fullscreen: bool | None = None, device: str = "cpu"):
         pygame.init()
         # Renderer is the single owner of the game window, so this is the one
         # place the caption is set. Both entry points (desktop run_client and
@@ -61,6 +61,13 @@ class Renderer:
             from client.mobile import IS_ANDROID
             fullscreen = IS_ANDROID
         self.fullscreen = bool(fullscreen)
+        # Render device: "cpu" = plain software display (default, always works).
+        # "gpu" = SDL2 hardware-accelerated present with vsync when the driver
+        # provides it; falls back to CPU if the mode cannot be created.
+        # The raycasting itself is CPU in both modes -- only the final display
+        # path differs, so gameplay is identical either way.
+        self.want_device = "gpu" if str(device).lower() == "gpu" else "cpu"
+        self.device = "cpu"
         want = normalize_size(*(size or (SCREEN_WIDTH, SCREEN_HEIGHT)))
         self.screen = self._set_mode(want, self.fullscreen)
         # Menus are laid out for a fixed 1000x700 canvas and blitted into the
@@ -73,8 +80,20 @@ class Renderer:
 
     # ── window ──────────────────────────────────────────────────────
     @staticmethod
-    def _set_mode(size, fullscreen: bool = False):
+    def _try_mode(size, flags: int, vsync: int):
+        """One ``set_mode`` attempt with a vsync request."""
+        return pygame.display.set_mode(size, flags, vsync=vsync)
+
+    def _set_mode(self, size, fullscreen: bool = False):
         """Create the display surface, falling back on failure.
+
+        ``want_device`` chooses the display path:
+        - ``cpu``: plain software window, no vsync / double buffer.
+        - ``gpu``: SDL2 accelerated, double-buffered present with vsync. In
+          pygame 2 requesting ``vsync=1`` selects SDL's accelerated renderer,
+          so the final frame is presented by the GPU when the driver has one.
+          If the driver refuses, we retry without vsync/DoubleBuf and record the
+          active mode as ``cpu`` rather than crashing.
 
         A 4K window can exhaust the display memory on some drivers, where
         ``set_mode`` raises ``pygame.error``. Dropping ``RESIZABLE`` is the
@@ -85,19 +104,59 @@ class Renderer:
         device screen *is* the window, and fullscreen is what hides the system
         bars (SDL uses immersive mode for it).
         """
-        if fullscreen:
-            # (0, 0) asks SDL for the current display size, so the phone's
-            # own resolution decides and no preset is applied.
+        base = pygame.FULLSCREEN if fullscreen else pygame.RESIZABLE
+        want_size = (0, 0) if fullscreen else size
+        want_gpu = self.want_device == "gpu"
+
+        def _plain():
+            if fullscreen:
+                try:
+                    return self._try_mode((0, 0), pygame.FULLSCREEN, 0)
+                except pygame.error:
+                    return pygame.display.set_mode((0, 0))
             try:
-                return pygame.display.set_mode((0, 0), pygame.FULLSCREEN)
+                return self._try_mode(size, pygame.RESIZABLE, 0)
             except pygame.error:
-                return pygame.display.set_mode((0, 0))
-        try:
-            return pygame.display.set_mode(size, pygame.RESIZABLE)
-        except pygame.error:
-            pygame.display.quit()
-            pygame.display.init()
-            return pygame.display.set_mode(size)
+                pygame.display.quit()
+                pygame.display.init()
+                return pygame.display.set_mode(size)
+
+        if want_gpu:
+            for flags in (base | pygame.DOUBLEBUF, base):
+                try:
+                    surf = self._try_mode(want_size, flags, 1)
+                    self.device = "gpu"
+                    return surf
+                except (pygame.error, TypeError):
+                    continue
+        self.device = "cpu"
+        return _plain()
+
+    # ── GPU present (optional) ───────────────────────────────────────
+    @property
+    def gpu_active(self) -> bool:
+        return self.device == "gpu"
+
+    def set_device(self, device: str) -> str:
+        """Switch CPU/GPU display mode. Returns the active device.
+
+        Recreates the window when needed so the SDL display mode matches. If
+        the GPU path is unavailable on this driver, ``device`` falls back to
+        ``cpu`` while ``want_device`` keeps the player's choice.
+        """
+        want = "gpu" if str(device).lower() == "gpu" else "cpu"
+        if want == self.want_device:
+            # Preference is unchanged: no need to recreate the window, even if
+            # the active mode fell back to CPU earlier in this session.
+            return self.device
+        self.want_device = want
+        self.screen = self._set_mode(self.screen.get_size(), self.fullscreen)
+        self.publish_size()
+        return self.device
+
+    def present_display(self) -> None:
+        """Present the final frame to the window."""
+        pygame.display.flip()
 
     def set_window_size(self, size) -> tuple[int, int]:
         """Resize the window and point the engine at the new pixel grid.

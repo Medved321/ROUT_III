@@ -82,7 +82,8 @@ class GameClient:
         self.settings = Settings()
         self.settings.load()
         initial_size = self.settings.resolution() or (SCREEN_WIDTH, SCREEN_HEIGHT)
-        self.renderer = Renderer(size=initial_size)
+        render_device = str(self.settings.get("render_device") or "CPU").lower()
+        self.renderer = Renderer(size=initial_size, device=render_device)
         self.renderer.on_resize = self._on_window_resized
         self.input_handler = InputHandler()
         self.assets = AssetManager()
@@ -102,6 +103,7 @@ class GameClient:
         self.bridge: RenderBridge | None = None
         self._apply_window()
         self.settings.apply_runtime(self.input_handler)
+        self.renderer.set_device(str(self.settings.get("render_device") or "CPU"))
         self._sync_control_hints()
         self.fps_cap = int(self.settings.get("fps_cap"))
         # Config values are the best quality; AdaptiveQuality may only degrade
@@ -454,7 +456,7 @@ class GameClient:
                 self.connect_screen.status = "Подключение…"
                 self.connect_screen.draw(self.renderer.ui)
                 self.renderer.present()
-                pygame.display.flip()
+                self.renderer.present_display()
                 self.connect_screen.status = ""
                 connected = await self._attempt_connect()
                 if connected:
@@ -462,7 +464,7 @@ class GameClient:
 
             self.connect_screen.draw(self.renderer.ui)
             self.renderer.present()
-            pygame.display.flip()
+            self.renderer.present_display()
             self.renderer.clock.tick(60)
             await asyncio.sleep(0.005)
         return False
@@ -602,7 +604,7 @@ class GameClient:
             ui.blit(line1, (40, 150))
             ui.blit(line2, (40, 175))
             self.renderer.present()
-            pygame.display.flip()
+            self.renderer.present_display()
             self.renderer.clock.tick(30)
             await asyncio.sleep(0.02)
         return False
@@ -666,7 +668,7 @@ class GameClient:
             if self.network.state != "game":
                 self.lobby_screen.draw(self.renderer.ui)
                 self.renderer.present()
-                pygame.display.flip()
+                self.renderer.present_display()
                 self.renderer.clock.tick(60)
 
             await asyncio.sleep(0.005)
@@ -695,7 +697,7 @@ class GameClient:
                 return
             screen.draw(self.renderer.ui)
             self.renderer.present()
-            pygame.display.flip()
+            self.renderer.present_display()
             self.renderer.clock.tick(60)
             await asyncio.sleep(0.005)
 
@@ -729,6 +731,7 @@ class GameClient:
             action = self.settings_screen.handle(mevents, self.settings)
             if action in ("back", "refresh"):
                 self.settings.apply_runtime(self.input_handler)
+                self.renderer.set_device(str(self.settings.get("render_device") or "CPU"))
                 self.fps_cap = int(self.settings.get("fps_cap"))
                 # Re-sync the adaptive adapter with the freshly applied config
                 # (render_scale is the new best quality, view_dist the new base).
@@ -748,7 +751,7 @@ class GameClient:
                 return
             self.settings_screen.draw(self.renderer.ui, self.settings)
             self.renderer.present()
-            pygame.display.flip()
+            self.renderer.present_display()
             self.renderer.clock.tick(60)
             await asyncio.sleep(0.005)
 
@@ -1159,7 +1162,7 @@ class GameClient:
             self.renderer.ui.blit(self._end_bg, (0, 0))
         self.end_screen.draw(self.renderer.ui)
         self.renderer.present()
-        pygame.display.flip()
+        self.renderer.present_display()
         self.renderer.clock.tick(self.fps_cap)
         await asyncio.sleep(0.005)
 
@@ -1244,7 +1247,7 @@ class GameClient:
             self.renderer.ui.blit(self._pause_bg, (0, 0))
         self.pause_screen.draw(self.renderer.ui)
         self.renderer.present()
-        pygame.display.flip()
+        self.renderer.present_display()
         self.renderer.clock.tick(self.fps_cap)
         await asyncio.sleep(0.005)
 
@@ -1741,7 +1744,7 @@ class GameClient:
         # Nothing is constructed here -- ``draw_touch`` is a no-op outside the
         # touch mode and blits cached surfaces inside it.
         self.input_handler.draw_touch(self.renderer.screen)
-        pygame.display.flip()
+        self.renderer.present_display()
         # clock.tick returns the wall-clock frame period in ms, i.e. exactly
         # the frame budget we need to measure for adaptive quality.
         frame_ms = self.renderer.clock.tick(self.fps_cap)

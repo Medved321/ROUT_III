@@ -30,6 +30,7 @@ DEFAULTS: dict = {
     "render_scale": 4,
     "vs_scale": 2,
     "quality_tier": 0,
+    "render_device": "CPU",
     "show_minimap": True,
     "show_crosshair": True,
     "fog_enabled": True,
@@ -67,6 +68,7 @@ WINDOW_SIZE_PRESETS: list[str] = [
 ]
 
 CONTROL_MODES: list[str] = ["Мышь", "Трактор", "Телефон"]
+RENDER_DEVICES: list[str] = ["CPU", "GPU"]
 
 # Smallest usable window. Below this the raycaster loses columns
 # (``const.W // SCALE``) and the HUD has no room.
@@ -112,6 +114,8 @@ SPEC: list[dict] = [
      "kind": "int", "min": 1, "max": 6, "step": 1},
     {"key": "quality_tier", "label": "Графический тир",
      "kind": "int", "min": 0, "max": 3, "step": 1},
+    {"key": "render_device", "label": "Рендер (CPU/GPU)",
+     "kind": "list", "values": RENDER_DEVICES},
     {"key": "show_minimap", "label": "Мини-карта", "kind": "bool"},
     {"key": "show_crosshair", "label": "Прицел", "kind": "bool"},
     {"key": "fog_enabled", "label": "Туман", "kind": "bool"},
@@ -285,6 +289,19 @@ def launch_config(cli_args=None) -> tuple[str, int, str]:
     return host, port, name
 
 
+def render_device(values) -> str:
+    """Stored render device label -> canonical label."""
+    if isinstance(values, str):
+        text = values.strip().lower()
+        if text in ("gpu", "гпу", "видеокарта", "hardware", "video"):
+            return "GPU"
+    return "CPU"
+
+
+def is_gpu(values) -> bool:
+    return render_device(values) == "GPU"
+
+
 def format_value(key: str, value) -> str:
     if key == "mouse_sensitivity":
         return f"{value * 1000:.1f}"
@@ -295,6 +312,8 @@ def format_value(key: str, value) -> str:
     if key == "quality_tier":
         return {0: "Авто", 1: "Хорошая", 2: "Средняя", 3: "Быстрая"}.get(
             int(value), "Авто")
+    if key == "render_device":
+        return "GPU (аппаратный)" if is_gpu(value) else "CPU (программный)"
     if key == "control_mode":
         return CONTROL_MODES[control_mode(value)]
     if key == "turn_speed":
@@ -497,6 +516,11 @@ class Settings:
             gs.quality_tier = tier
             gs.quality_mode = "manual"
             gs.flat_textured = TIER_DEFS[tier]["flats"] == "textured"
+
+        # Render device: "GPU" requests SDL2's accelerated, vsynced display
+        # present; "CPU" keeps a plain software window. Renderer owns the actual
+        # display mode and falls back to CPU if the driver refuses GPU.
+        gs.render_device = "gpu" if is_gpu(self.get("render_device")) else "cpu"
 
         self._apply_audio()
 

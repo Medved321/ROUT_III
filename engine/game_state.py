@@ -122,6 +122,10 @@ players = []
 # clock of its own, so the client measures it and feeds it here once per
 # frame; 0 means "not measured yet" and the readout stays hidden.
 fps = 0.0
+
+# Render device preference: 'cpu' (default, software) or 'gpu' (SDL2 hardware
+# renderer for final present when available).
+render_device = 'cpu'
 kills = 0
 rounds = 0
 shots_fired = 0

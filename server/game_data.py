@@ -12,7 +12,7 @@ from shared.combat import (  # noqa: F401  (re-exports for legacy imports)
 )
 from shared.components import DEFAULT_GRAVITY_PX_PER_SEC2
 
-TILE = 64.0
+TILE = 14.0
 # Legacy names stay as the DEFAULT values for imports that do not need runtime
 # frequency. The authoritative rate lives on GameServer and is threaded into
 # GameWorld; never use these aliases for a live tick conversion.
@@ -35,7 +35,7 @@ MOVE_SPEED_PX = 250.0   # 3.0 tiles/s * 64  (per-second speed)
 # rate; the constants below are only the default-rate view for legacy imports.
 DASH_SPEED_MULT = 6
 DASH_SECONDS = 0.35
-DASH_COOLDOWN_SECONDS = 0.75
+DASH_COOLDOWN_SECONDS = 1.75
 DASH_TICKS = ticks_for_seconds(DASH_SECONDS)
 DASH_COOLDOWN_TICKS = ticks_for_seconds(DASH_COOLDOWN_SECONDS)
 # Longest step a single can_move_px() call may take. Equals the walking step, so
@@ -88,7 +88,7 @@ START_SHELLS = 15
 START_RIFLE_AMMO = 100
 START_BFG_AMMO = 3
 START_INITIAL_AMMO = {
-    'pstl': 200, 'shl': 40, 'slg': 100, 'rck': 10, 'BFG': 5,
+    'pstl': 100, 'shl': 15, 'slg': 100, 'rck': 10, 'BFG': 3,
 }
 
 AMMO_KEYS = ('pstl', 'shl', 'slg', 'rck', 'BFG')
@@ -117,7 +117,7 @@ ARMOR_MAX = 200
 # HASTE multiplies walking speed, BERSERK doubles damage and makes shots free,
 # INVULN refuses damage outright. Durations are declared in seconds and become
 # ticks at the running rate.
-HASTE_SPEED_MULT = 1.5
+HASTE_SPEED_MULT = 15
 BERSERK_DMG_MULT = 20
 POWERUP_SECONDS = {'BERSERK': 60.0, 'HASTE': 20.0, 'INVULN': 30.0}
 
@@ -234,6 +234,7 @@ WPN = [
     {'n': 'RIFLE',    'd': 4,  'r': 850,   'f': 8,  'a': 'slg',  'c': (100, 0, 0),  'snd': 'rifle', 'proj': True, 'proj_spd': PLAYER_PROJ_SPEED, 'proj_max_dist': PLAYER_PROJ_MAX_DIST},
     {'n': 'BFG',      'd': 5000, 'r': 16500,  'f': 30, 'a': 'BFG',  'c': (0, 60, 0),    'snd': 'bfg', 'charge': True},
     {'n': 'SSG',      'd': 25,  'r': 720,   'f': 50, 'a': 'shl',  'c': (80, 50, 25),  'snd': 'ssg', 'cost': 2, 'pellets': 14, 'cone': 0.15},
+    {'n': 'YADERKA',      'd': 2500,  'r': 720,   'f': 50, 'a': 'shl',  'c': (80, 50, 25),  'snd': 'rck', 'cost': 1, 'pellets': 100, 'cone': 1},
 ]
 
 # --- enemies --------------------------------------------------------------
