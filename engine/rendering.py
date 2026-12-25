@@ -1324,7 +1324,7 @@ def render(vh=None, vy=None):
                     world_h = 64
                 proj = sector_render.project_object(
                     s_obj['x'], s_obj['y'], world_h, _RH, _RY,
-                    floor_z=s_obj.get('z', 0.0))
+                    floor_z=s_obj.get('z'))
                 if proj is None:
                     continue
                 sx, sh, spr_flr, perp = proj
@@ -1552,7 +1552,8 @@ def render(vh=None, vy=None):
                     from engine import sector_render
 
                     proj = sector_render.project_object(
-                        bot['x'], bot['y'], 56, _RH, _RY)
+                        bot['x'], bot['y'], 56, _RH, _RY,
+                        floor_z=bot.get('z'))
                     if proj is None:
                         continue
                     sx2, sh2, bot_flr, occ2 = proj

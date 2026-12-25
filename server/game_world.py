@@ -107,7 +107,8 @@ def _angle_diff_signed(target: float, current: float) -> float:
 class GameWorld:
     def __init__(self, mode: str = 'pve',
                  game_map: GameMap | SectorMap | None = None,
-                 tick_rate: int = DEFAULT_TICK_RATE):
+                 tick_rate: int = DEFAULT_TICK_RATE,
+                 ai_settings: dict | None = None):
         # One authoritative rate per world. Every tick-denominated duration and
         # px-per-tick speed is derived from it so changing --fps preserves real
         # time instead of silently shortening or stretching the game.
@@ -126,6 +127,12 @@ class GameWorld:
         self.impact_ttl = impact_ttl(self.tick_rate)
         self.corpse_lifetime = corpse_lifetime(self.tick_rate)
         self.ranged_db = ranged_db(self.tick_rate)
+        # Server-wide AI difficulty (speed, accuracy, reaction delay). Defaults
+        # reproduce the original hardcoded AI exactly.
+        self.ai_speed = 1.0
+        self.ai_accuracy = 1.0
+        self.ai_reaction_ticks = 0
+        self.set_ai_settings(**(ai_settings or {}))
 
         self.entities = EntityManager()
         self.game_map = game_map if game_map is not None else GameMap()
@@ -220,6 +227,17 @@ class GameWorld:
         self._script_sector_inside: dict[int, list[int]] = {}
         self._script_moves: dict[int, list[tuple[float, float, float, float]]] = {}
         self._script_portals: dict[int, set[int]] = {}
+
+    def set_ai_settings(self, speed: float = 1.0, accuracy: float = 1.0,
+                        reaction_ms: int = 0) -> None:
+        """Apply server-wide AI difficulty live, without changing spawn data."""
+        self.ai_speed = max(0.5, min(2.0, float(speed)))
+        self.ai_accuracy = max(0.5, min(2.0, float(accuracy)))
+        reaction_ms = max(0, min(1000, int(reaction_ms)))
+        # ms_to_ticks has a "at least one tick" floor for cooldowns; reaction
+        # 0 ms must mean *no* delay, so bypass the floor at zero.
+        self.ai_reaction_ticks = (
+            ms_to_ticks(reaction_ms, self.tick_rate) if reaction_ms else 0)
 
     # ------------------------------------------------------------------
     #  Map scripts: compile + per-player state
@@ -786,13 +804,15 @@ class GameWorld:
             'spawn_x': x,
             'spawn_y': y,
             'spawn_pa': angle,
-            # Support height (host floor; enemies never stand on a slab).
-            # Internal only: the enemy wire record has no vertical, and the
-            # renderer derives an enemy's floor from the map.
+            # Support height (host floor at spawn; enemies may step onto a
+            # reachable slab). Sent in the enemy wire record so the renderer
+            # projects the model from its own floor, not from the camera's.
             'z': self._ground_z(x, y),
             'spawn_z': self._ground_z(x, y),
             'attack_from': None,
             'attack_ticks': 0,
+            'react_key': None,
+            'react_left': 0,
             # Index into the map's ``things`` for map-placed enemies; a
             # scenario "delete" may only remove those, never a spawned one.
             'origin_thing': origin_thing,
@@ -1169,6 +1189,8 @@ class GameWorld:
                 'strafe_t': 0,
                 'think_t': 0,
                 'jump_t': 0,
+                'target_key': None,
+                'react_left': 0,
             })
             ai['think_t'] -= 1
             ai['strafe_t'] -= 1
@@ -1196,6 +1218,10 @@ class GameWorld:
             move_x = 0
             move_y = 0
             want_shoot = False
+            target_key = ('e', target[0]) if target is not None else None
+            if target_key != ai.get('target_key'):
+                ai['target_key'] = target_key
+                ai['react_left'] = self.ai_reaction_ticks if target_key else 0
             if target is None:
                 # Wander a bit.
                 if ai['think_t'] <= 0:
@@ -1204,6 +1230,10 @@ class GameWorld:
                 wander = ai.get('wander', rot.angle)
                 rot.angle = normalize_angle(rot.angle + _angle_diff_signed(wander, rot.angle) * 0.08)
                 move_x = 1
+            elif ai.get('react_left', 0) > 0:
+                # Reaction delay: the target is seen, but the bot has not acted
+                # on it yet.  No turn, movement or shot until it expires.
+                ai['react_left'] -= 1
             else:
                 _, _, tpos, _ = target
                 dx = tpos.x - pos.x
@@ -1212,7 +1242,9 @@ class GameWorld:
                 aim = math.atan2(dy, dx)
                 # Smooth aim toward target (smart but not perfect).
                 diff = _angle_diff_signed(aim, rot.angle)
-                rot.angle = normalize_angle(rot.angle + max(-0.18, min(0.18, diff)))
+                aim_step = min(0.9, 0.18 * self.ai_accuracy)
+                rot.angle = normalize_angle(
+                    rot.angle + max(-aim_step, min(aim_step, diff)))
 
                 has_los = self.has_los_px(pos.x, pos.y, tpos.x, tpos.y,
                                           pos.z + EYE_HEIGHT, tpos.z + EYE_HEIGHT)
@@ -1250,18 +1282,20 @@ class GameWorld:
 
                 # Shoot when roughly aimed and visible.
                 aim_err = abs(_angle_diff_signed(aim, rot.angle))
-                if has_los and aim_err < 0.18 and dist < 1100:
+                aim_gate = 0.18 / self.ai_accuracy
+                if has_los and aim_err < aim_gate and dist < 1100:
                     want_shoot = True
 
                 # Occasional dash to close distance.
-                if dash is not None and dash.cooldown <= 0 and has_los and 260 < dist < 650 and aim_err < 0.35:
+                dash_gate = 0.35 / self.ai_accuracy
+                if dash is not None and dash.cooldown <= 0 and has_los and 260 < dist < 650 and aim_err < dash_gate:
                     dash.ticks = self.dash_ticks
                     dash.cooldown = self.dash_cooldown_ticks
 
             # Apply movement through velocity (same path as human players).
             cos_a = math.cos(rot.angle)
             sin_a = math.sin(rot.angle)
-            spd = MOVE_SPEED_PX * self.tick_interval
+            spd = MOVE_SPEED_PX * self.tick_interval * self.ai_speed
             dashing = dash is not None and dash.ticks > 0
             if dashing:
                 spd *= DASH_SPEED_MULT
@@ -1786,7 +1820,7 @@ class GameWorld:
 
             ex, ey = en['x'], en['y']
             etype = en['t']
-            espd = en['spd']
+            espd = en['spd'] * self.ai_speed
 
             # --- infighting target (retaliate against the attacker) --------
             target_enemy = None
@@ -1850,6 +1884,20 @@ class GameWorld:
                     en['x'] = nx
                     en['y'] = ny
                     en['z'] = z
+
+            # --- reaction delay on a newly acquired target ---------------
+            if target_eid is not None:
+                target_key = ('e', target_eid)
+            elif target_enemy is not None:
+                target_key = ('n', target_enemy['id'])
+            else:
+                target_key = None
+            if target_key != en.get('react_key'):
+                en['react_key'] = target_key
+                en['react_left'] = self.ai_reaction_ticks if target_key else 0
+            if en.get('react_left', 0) > 0:
+                en['react_left'] -= 1
+                continue
 
             # --- movement toward target / wander --------------------------
             # Pathing keeps its own (unlimited) heading, so slowing the turn
@@ -1918,7 +1966,7 @@ class GameWorld:
         if sum(1 for b in self.bullets if not b.get('from_player')) >= MAX_ENEMY_PROJ:
             return
         base_angle = math.atan2(dy, dx)
-        cone = rdb.get('cone', 0.06)
+        cone = rdb.get('cone', 0.06) / self.ai_accuracy
         for _ in range(rdb.get('n', 1)):
             angle = base_angle + random.uniform(-cone, cone)
             spd = rdb['spd']
@@ -2496,6 +2544,8 @@ class GameWorld:
         en['anim_state'] = 0
         en['attack_from'] = None
         en['attack_ticks'] = 0
+        en['react_key'] = None
+        en['react_left'] = 0
 
     # ------------------------------------------------------------------
     #  State snapshots for protocol encoding

@@ -314,7 +314,7 @@ class RenderBridge:
             entry = {
                 'x': b['x'],
                 'y': b['y'],
-                'z': b.get('z', 0.0),
+                'z': b.get('z'),
                 'col': b.get('col', (255, 255, 0)),
                 'from_player': bool(b.get('from_player', 0)),
             }
@@ -327,8 +327,8 @@ class RenderBridge:
         # flag: the engine draws anything with a 't', and 'a' lets a
         # fade-out/pop effect key off it without a second list.
         gs.items = [
-            {'x': it['x'], 'y': it['y'], 't': it['type'],
-             'a': True, 'id': it.get('id', 0)}
+            {'x': it['x'], 'y': it['y'], 'z': it.get('z'),
+             't': it['type'], 'a': True, 'id': it.get('id', 0)}
             for it in (items or [])
         ]
         # Armor and the active buff are per-player HUD state read straight
@@ -478,7 +478,7 @@ class RenderBridge:
         x, y = e['x'], e['y']
         ls = int(e.get('ls', 0) or 0)
         entry = {
-            'x': x, 'y': y, 'z': e.get('z', 0.0),
+            'x': x, 'y': y, 'z': e.get('z'),
             'pa': e.get('angle', 0.0),
             'a': state == 0 and hp > 0,
             'dying': 0 if hp > 0 else 15,
@@ -528,7 +528,7 @@ class RenderBridge:
             name = str(etype)
         db = CLIENT_ENEMY_DB.get(name, {})
         return {
-            'x': c['x'], 'y': c['y'],
+            'x': c['x'], 'y': c['y'], 'z': c.get('z'),
             't': name,
             'col': db.get('col', (200, 200, 200)),
             'time': 300,

@@ -291,6 +291,21 @@ class NetworkClient:
         from shared.protocol import encode_spawn_bot
         self._endpoint.send_reliable(PacketType.SPAWN_BOT, encode_spawn_bot())
 
+    def send_ai_settings(self, speed: float, accuracy: float,
+                         reaction_ms: int) -> None:
+        """Reliable, idempotent server-wide AI difficulty update.
+
+        Works in lobby and in game: the values affect every world on the server,
+        including parties the client has not joined yet.
+        """
+        if not self.connected or self._endpoint is None:
+            return
+        from shared.protocol import encode_ai_settings
+        self._endpoint.send_reliable(
+            PacketType.AI_SETTINGS,
+            encode_ai_settings(speed, accuracy, reaction_ms),
+        )
+
     def connection_made(self, transport) -> None:
         self.transport = transport
 
@@ -430,6 +445,18 @@ class NetworkClient:
         dy = b['y'] - a['y']
         return (dx * dx + dy * dy) ** 0.5
 
+    @staticmethod
+    def _blend_z(oz, nz, t: float):
+        """Interpolate vertical support; missing ``z`` stays unknown (None).
+
+        ``0`` is a real floor height on many maps, so an absent ``z`` must not
+        be replaced with it: the renderer then falls back to the sector floor
+        under the entity instead of pinning it to the world origin.
+        """
+        if isinstance(oz, (int, float)) and isinstance(nz, (int, float)):
+            return oz + (nz - oz) * t
+        return nz
+
     def _blend_bullets(self, old_bul: list[dict], new_bul: list[dict], t: float) -> list[dict]:
         if not old_bul:
             return new_bul
@@ -453,6 +480,7 @@ class NetworkClient:
                 result.append({
                     'x': ob['x'] + (nb['x'] - ob['x']) * t,
                     'y': ob['y'] + (nb['y'] - ob['y']) * t,
+                    'z': self._blend_z(ob.get('z'), nb.get('z'), t),
                     'col': nb.get('col'),
                     'from_player': bool(nb.get('from_player', 0)),
                 })
@@ -484,6 +512,7 @@ class NetworkClient:
                 'id': pid,
                 'x': op['x'] + (p['x'] - op['x']) * t,
                 'y': op['y'] + (p['y'] - op['y']) * t,
+                'z': self._blend_z(op.get('z'), p.get('z'), t),
                 'angle': self._interp_angle(op['angle'], p['angle'], t),
                 'health': p.get('health', op.get('health', 0)),
                 'state': p.get('state', op.get('state', 0)),
@@ -503,6 +532,7 @@ class NetworkClient:
                 'id': e['id'],
                 'x': oe['x'] + (e['x'] - oe['x']) * t,
                 'y': oe['y'] + (e['y'] - oe['y']) * t,
+                'z': self._blend_z(oe.get('z'), e.get('z'), t),
                 'angle': self._interp_angle(oe.get('angle', 0.0), e.get('angle', 0.0), t),
                 'type': e.get('type', oe.get('type', 0)),
                 'hp': e.get('hp', oe.get('hp', 0)),

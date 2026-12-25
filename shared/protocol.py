@@ -97,6 +97,10 @@ class PacketType(IntEnum):
     # Reliable "spawn one PvP bot" request (C -> S, empty body). The server
     # creates a bot player in the sender's PvP party.
     SPAWN_BOT = 0x29
+    # Reliable AI difficulty settings (C -> S, "!ffH": speed, accuracy,
+    # reaction_ms). Server-wide and idempotent; applies to PvP bots and PvE
+    # monsters alike.
+    AI_SETTINGS = 0x2A
 
 
 # Action intent bits carried by the PLAYER_INPUT `flags` byte. A bitfield
@@ -647,6 +651,14 @@ def encode_spawn_bot() -> bytes:
 
 def decode_spawn_bot(data: bytes) -> None:
     return None
+
+
+def encode_ai_settings(speed: float, accuracy: float, reaction_ms: int) -> bytes:
+    return struct.pack("!ffH", float(speed), float(accuracy), int(reaction_ms))
+
+
+def decode_ai_settings(data: bytes) -> tuple[float, float, int]:
+    return struct.unpack("!ffH", data)
 
 
 def encode_join_request(name: str) -> bytes:

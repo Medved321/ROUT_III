@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import struct
 import time
 import math
 from pathlib import Path
@@ -18,7 +19,9 @@ from shared.combat import (
     DEFAULT_TICK_RATE, fire_reason_code, normalize_angle,
     tick_interval, validate_tick_rate,
 )
-from shared.protocol import INPUT_FLAG_DASH, INPUT_FLAG_JUMP, INPUT_FLAG_USE
+from shared.protocol import (
+    INPUT_FLAG_DASH, INPUT_FLAG_JUMP, INPUT_FLAG_USE, decode_ai_settings,
+)
 from server.game_world import GameWorld
 from server.game_data import (
     MOVE_SPEED_PX, TICK_DRAIN_MAX,
@@ -62,6 +65,10 @@ class GameServer:
         self.tick_rate = validate_tick_rate(tick_rate)
         self.tick_interval = tick_interval(self.tick_rate)
         self.lobby = Lobby(tick_rate=self.tick_rate)
+        # Server-wide AI difficulty; overridden by a reliable AI_SETTINGS
+        # message from any joined client.
+        self.ai_settings: dict = {'speed': 1.0, 'accuracy': 1.0, 'reaction_ms': 0}
+        self.lobby.ai_settings = self.ai_settings
         self.network = ServerNetwork(host, port)
         if releases_dir is None:
             releases_dir = os.environ.get(
@@ -92,6 +99,7 @@ class GameServer:
         self.network.on_fire(self._on_player_fire)
         self.network.on_respawn(self._on_player_respawn)
         self.network.on_spawn_bot(self._on_spawn_bot)
+        self.network.on_ai_settings(self._on_ai_settings)
 
         await self.network.start()
         logger.info(f"Game server started, tick rate: {self.tick_rate}")
@@ -459,6 +467,29 @@ class GameServer:
         party.world.bot_ids.add(bot_id)
         logger.info(f"Spawned bot {name} (id={bot_id}) in party {party.id}")
         self._broadcast_lobby()
+
+    def apply_ai_settings(self, speed: float, accuracy: float,
+                          reaction_ms: int) -> bool:
+        """Validate and apply server-wide AI difficulty to all worlds."""
+        if not all(math.isfinite(float(v)) for v in (speed, accuracy)):
+            return False
+        speed = max(0.5, min(2.0, float(speed)))
+        accuracy = max(0.5, min(2.0, float(accuracy)))
+        reaction_ms = max(0, min(1000, int(reaction_ms)))
+        values = {'speed': speed, 'accuracy': accuracy,
+                  'reaction_ms': reaction_ms}
+        self.ai_settings = values
+        self.lobby.ai_settings = values
+        for party in self.lobby.parties.values():
+            party.world.set_ai_settings(**values)
+        return True
+
+    def _on_ai_settings(self, session: PlayerSession, payload: bytes) -> None:
+        try:
+            speed, accuracy, reaction_ms = decode_ai_settings(payload)
+        except (struct.error, ValueError, TypeError):
+            return
+        self.apply_ai_settings(speed, accuracy, reaction_ms)
 
     def _apply_input(
         self, world: GameWorld, entity_id: int, session: PlayerSession,

@@ -360,6 +360,21 @@ class GameClient:
         mode = self.settings.get("control_mode")
         self.lobby_screen.control_hints = control_hints(mode)
 
+    def _push_ai_settings(self) -> None:
+        """Send local AI difficulty to the authoritative server.
+
+        Called on connect, on entering a party and on leaving settings, so the
+        server always sees the current config.json values even if they were
+        changed while disconnected or the server restarted.
+        """
+        if self.network is None:
+            return
+        self.network.send_ai_settings(
+            float(self.settings.get("ai_speed")),
+            float(self.settings.get("ai_accuracy")),
+            int(self.settings.get("ai_reaction")),
+        )
+
     def _apply_window_events(self) -> None:
         """Re-create the window after a player drag.
 
@@ -491,6 +506,7 @@ class GameClient:
         self.host = host
         self.port = port
         self.player_name = name
+        self._push_ai_settings()
         # Remember the address/name for the next launch; CLI overrides
         # (--host/--port/--name) are intentionally not written back.
         save_server_settings(host, port, name)
@@ -744,6 +760,7 @@ class GameClient:
                 self._apply_quality()
                 self._apply_window()
                 self._sync_control_hints()
+                self._push_ai_settings()
                 if not from_pause:
                     if action == "refresh":
                         self.network.send_get_lobby()
@@ -787,6 +804,7 @@ class GameClient:
         # Re-apply config after the bridge exists so FOV/view_dist/render_scale
         # from config.json are exactly what the game renders with.
         self.settings.apply_runtime(self.input_handler)
+        self._push_ai_settings()
         self._base_view_dist = int(self.settings.get("view_dist"))
         self.quality.reset(
             base_scale=int(self.settings.get("render_scale")),

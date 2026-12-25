@@ -45,6 +45,11 @@ DEFAULTS: dict = {
     "fps_cap": 60,
     "sfx_vol": 0.8,
     "music_vol": 0.4,
+    # Server-authoritative AI difficulty (applies to PvP bots and PvE monsters).
+    # Defaults reproduce the original hardcoded behaviour exactly.
+    "ai_speed": 1.0,
+    "ai_accuracy": 1.0,
+    "ai_reaction": 0,
     "server_host": "localhost",
     "server_port": 7777,
     "player_name": "Player",
@@ -127,6 +132,12 @@ SPEC: list[dict] = [
      "kind": "float", "min": 0.0, "max": 1.0, "step": 0.1},
     {"key": "music_vol", "label": "Громкость музыки",
      "kind": "float", "min": 0.0, "max": 1.0, "step": 0.1},
+    {"key": "ai_speed", "label": "Скорость ИИ",
+     "kind": "float", "min": 0.5, "max": 2.0, "step": 0.1},
+    {"key": "ai_accuracy", "label": "Меткость ИИ",
+     "kind": "float", "min": 0.5, "max": 2.0, "step": 0.1},
+    {"key": "ai_reaction", "label": "Реакция ИИ (мс)",
+     "kind": "int", "min": 0, "max": 1000, "step": 50},
 ]
 
 SPEC_BY_KEY = {s["key"]: s for s in SPEC}
@@ -318,6 +329,10 @@ def format_value(key: str, value) -> str:
         return CONTROL_MODES[control_mode(value)]
     if key == "turn_speed":
         return f"{float(value):.1f} рад/с"
+    if key in ("ai_speed", "ai_accuracy"):
+        return f"{float(value):.1f}×"
+    if key == "ai_reaction":
+        return f"{int(value)} мс"
 
     if key == "turn_accel":
         return f"{float(value):.1f}"

@@ -11,11 +11,12 @@ logger = logging.getLogger(__name__)
 
 class Party:
     def __init__(self, party_id: int, name: str, mode: str = 'pve', game_map=None,
-                 tick_rate: int = DEFAULT_TICK_RATE):
+                 tick_rate: int = DEFAULT_TICK_RATE, ai_settings=None):
         self.id = party_id
         self.name = name
         self.mode = mode  # 'pve' or 'pvp'
-        self.world = GameWorld(mode=mode, game_map=game_map, tick_rate=tick_rate)
+        self.world = GameWorld(mode=mode, game_map=game_map, tick_rate=tick_rate,
+                               ai_settings=ai_settings)
         self.members: dict[int, PlayerSession] = {}  # player_id -> session
 
     def add_member(self, session: PlayerSession) -> int:
@@ -50,8 +51,10 @@ class Party:
 
 
 class Lobby:
-    def __init__(self, tick_rate: int = DEFAULT_TICK_RATE):
+    def __init__(self, tick_rate: int = DEFAULT_TICK_RATE, ai_settings=None):
         self.tick_rate = validate_tick_rate(tick_rate)
+        # Server-wide AI difficulty inherited by every new party.
+        self.ai_settings: dict = dict(ai_settings) if ai_settings else {}
         self.parties: dict[int, Party] = {}
         self._next_party_id: int = 1
 
@@ -70,7 +73,7 @@ class Lobby:
 
     def create_party(self, name: str, mode: str = 'pve', game_map=None) -> Party:
         party = Party(self._allocate_party_id(), name, mode, game_map=game_map,
-                      tick_rate=self.tick_rate)
+                      tick_rate=self.tick_rate, ai_settings=self.ai_settings)
         self.parties[party.id] = party
         logger.info(f"Party created: {name} (id={party.id}, mode={mode})")
         return party

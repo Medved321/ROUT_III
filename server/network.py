@@ -29,6 +29,7 @@ RELIABLE_INNER = frozenset({
     PacketType.FIRE,
     PacketType.PLAYER_RESPAWN,
     PacketType.SPAWN_BOT,
+    PacketType.AI_SETTINGS,
 })
 
 # Hard ceiling on how many peer addresses the server will remember at once.
@@ -73,6 +74,7 @@ class ServerNetwork:
         self._on_fire_callback = None
         self._on_respawn_callback = None
         self._on_spawn_bot_callback = None
+        self._on_ai_settings_callback = None
         # Addresses that produced a connection-reset / port-unreachable error:
         # they get no more traffic and their sessions are removed next tick.
         self.unreachable: set[tuple[str, int]] = set()
@@ -121,6 +123,9 @@ class ServerNetwork:
 
     def on_spawn_bot(self, callback):
         self._on_spawn_bot_callback = callback
+
+    def on_ai_settings(self, callback):
+        self._on_ai_settings_callback = callback
 
     async def start(self) -> None:
         loop = asyncio.get_running_loop()
@@ -280,6 +285,8 @@ class ServerNetwork:
             self._with_session(addr, self._on_respawn_callback)
         elif inner == PacketType.SPAWN_BOT:
             self._with_session(addr, self._on_spawn_bot_callback)
+        elif inner == PacketType.AI_SETTINGS:
+            self._with_session(addr, self._on_ai_settings_callback, payload)
 
     def allocate_player_id(self) -> int:
         pid = self._next_player_id
@@ -289,10 +296,10 @@ class ServerNetwork:
     def _get_session(self, addr: tuple[str, int]) -> PlayerSession | None:
         return self.players.get(addr)
 
-    def _with_session(self, addr: tuple[str, int], callback) -> None:
+    def _with_session(self, addr: tuple[str, int], callback, *args) -> None:
         session = self._get_session(addr)
         if session is not None and callback:
-            callback(session)
+            callback(session, *args)
 
     def _protocol_ok(self, addr: tuple[str, int]) -> bool:
         return bool(self.client_info.get(addr, {}).get("protocol_ok"))

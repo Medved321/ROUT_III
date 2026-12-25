@@ -114,12 +114,16 @@ class _FakeNet:
         self.host, self.port = host, port
         self.last_error = None
         self.player_id = 1
+        self.ai_settings = None
 
     async def connect(self, name):
         return True
 
     def disconnect(self):
         pass
+
+    def send_ai_settings(self, speed, accuracy, reaction_ms):
+        self.ai_settings = (speed, accuracy, reaction_ms)
 
 orig_net = client_mod.NetworkClient
 client_mod.NetworkClient = _FakeNet
@@ -131,6 +135,7 @@ try:
     gc.connect_screen.port = '4321'
     gc.connect_screen.name = 'TypedName'
     assert asyncio.run(gc._attempt_connect()) is True
+    assert gc.network.ai_settings == (1.0, 1.0, 0), gc.network.ai_settings
 finally:
     client_mod.NetworkClient = orig_net
 
