@@ -131,10 +131,13 @@ class SectorScene:
     def rebuild_from_map(self) -> None:
         """Re-scan the owning SectorMap's geometry into the cached lists.
 
-        Called after runtime geometry changes (script-spawned walls) so the
-        wall path draws the new segments without rebuilding the whole scene
-        object on the client.
+        Called after runtime geometry changes (script-spawned walls, script-
+        deleted lines) so the wall path draws the new segments without
+        rebuilding the whole scene object on the client.  Live door progress
+        comes from the world snapshot, not from the map, so it survives a
+        rebuild; the minimap's per-scene segment cache does not.
         """
+        doors = getattr(self, 'door_progress', None)
         verts = self.sm.verts
         lds = self.sm.linedefs
         sd = self.sm.sidedefs
@@ -186,7 +189,7 @@ class SectorScene:
         # dict reads as shut (``progress == 0``), which is the safe default.
         door_lister = getattr(self.sm, 'door_linedefs', None)
         self.door_lines = set(door_lister()) if door_lister else set()
-        self.door_progress: dict[int, float] = {}
+        self.door_progress: dict[int, float] = dict(doors) if doors else {}
         # Linear portals (``special == SPECIAL_PORTAL``): symmetric pairs of
         # lines of any sidedness.  Built once per scene, not per seg or per
         # frame; an asymmetric/degenerate link is absent here and stays a wall.
@@ -218,6 +221,10 @@ class SectorScene:
         # same surface objects (otherwise every frame would miss the cache).
         self._wall_surf_cache: dict[str, object] = {}
         self._fallback_wall_s = None
+        # The minimap caches its segments by (id(scene), box): mutating this
+        # scene in place keeps its identity, so its cache must be dropped here.
+        from engine import sector_minimap
+        sector_minimap.invalidate()
 
     def sector_of_side(self, side: int) -> int:
         sd = self.sm.sidedefs

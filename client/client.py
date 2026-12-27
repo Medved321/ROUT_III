@@ -140,7 +140,7 @@ class GameClient:
         # the server already collides with, so it is not a second executor.
         self._script_wall_prev: tuple[float, float] | None = None
         self._script_wall_sides: dict[int, int] = {}
-        self._script_wall_fired: set[int] = set()
+        self._script_wall_inside: dict[int, int] = {}
         # Support height under the local player, straight from the snapshot.
         # None until the first snapshot of a sector party, and always None on
         # a tile map, where the world is flat by construction.
@@ -791,7 +791,7 @@ class GameClient:
             self.bridge.set_sector_map(self.sector_map)
             self._script_wall_prev = None
             self._script_wall_sides.clear()
-            self._script_wall_fired.clear()
+            self._script_wall_inside.clear()
         else:
             self.game_map = GameMap.from_bytes(
                 self.network.map_data,
@@ -1210,7 +1210,7 @@ class GameClient:
         self._end_bg = None
         self._script_wall_prev = None
         self._script_wall_sides.clear()
-        self._script_wall_fired.clear()
+        self._script_wall_inside.clear()
         self.match_phase = 'playing'
         self.match_winner = 0
         self.match_time_left = 0
@@ -1492,8 +1492,12 @@ class GameClient:
         side bookkeeping).  The client repeats the *same* shared crossing
         rule over its own snapshot positions so a spawned wall appears, or a
         deleted line disappears, during the current party instead of only on
-        the next join.  Each script fires at most once locally, so prediction
-        cannot outrun the server.
+        the next join.  A script fires on every real crossing / entrance,
+        exactly as the server's ``_update_scripts`` does: a once-per-party cap
+        desynchronised the client map from the server's on a return trip, so
+        walls the server spawned were invisible here and vice versa.  Only wall
+        actions mutate the client map: entity spawn/delete arrives in
+        WORLD_STATE.
         """
         sm = self.sector_map
         if sm is None or not sm.scripts:
@@ -1512,48 +1516,85 @@ class GameClient:
             return
         px, py = pos
         prev = self._script_wall_prev
-        self._script_wall_prev = (px, py)
-        if prev is None:
-            return
-        moves = [(prev[0], prev[1], px, py)]
-        sides = self._script_wall_sides
+        self._script_wall_prev = pos
         # The authored map holds MapScript dataclasses, not the server's
         # compiled dicts: read fields with getattr and derive the same line
         # frame once per script (the server does it in _compile_scripts).
         line_frame = getattr(sm, '_line_frame', None)
+        find_sector = getattr(sm, 'find_sector_at', None)
+        sides = self._script_wall_sides
+        inside = self._script_wall_inside
+        if prev is None:
+            # Seed each trigger's state from the landing position without
+            # firing, matching the server's _script_seed_state on join.
+            for i, sc in enumerate(sm.scripts):
+                kind = getattr(sc, 'target_kind', None)
+                target = getattr(sc, 'target', -1)
+                if kind == 'line' and line_frame is not None:
+                    if not 0 <= target < len(sm.linedefs):
+                        continue
+                    frame = line_frame(target, sm.linedefs, sm.verts)
+                    if frame is not None:
+                        sides[i] = SectorMap.script_frame(frame, px, py)
+                elif kind == 'sector' and find_sector is not None:
+                    if 0 <= target < len(sm.sectors):
+                        inside[i] = 1 if find_sector(px, py) == target else 0
+            return
+        moves = [(prev[0], prev[1], px, py)]
+        changed = False
         for i, sc in enumerate(sm.scripts):
-            action = getattr(sc, "action", None)
-            if action not in (SCRIPT_SPAWN_WALL, SCRIPT_DELETE_LINE):
+            kind = getattr(sc, 'target_kind', None)
+            target = getattr(sc, 'target', -1)
+            fired = False
+            if kind == 'line' and line_frame is not None:
+                if not 0 <= target < len(sm.linedefs):
+                    continue
+                frame = line_frame(target, sm.linedefs, sm.verts)
+                if frame is None:
+                    continue
+                fired = SectorMap.script_crossed(frame, moves, sides, i)
+                sides[i] = SectorMap.script_frame(frame, px, py)
+            elif kind == 'sector' and find_sector is not None:
+                if not 0 <= target < len(sm.sectors):
+                    continue
+                now = 1 if find_sector(px, py) == target else 0
+                fired = bool(now and not inside.get(i, 0))
+                inside[i] = now
+            else:
                 continue
-            if i in self._script_wall_fired:
+            action = getattr(sc, 'action', None)
+            if not fired or action not in (SCRIPT_SPAWN_WALL, SCRIPT_DELETE_LINE):
                 continue
-            if getattr(sc, "target_kind", None) != "line" or line_frame is None:
-                continue
-            target = getattr(sc, "target", -1)
-            if not 0 <= target < len(sm.linedefs):
-                continue
-            frame = line_frame(target, sm.linedefs, sm.verts)
-            if frame is None:
-                continue
-            if not SectorMap.script_crossed(frame, moves, sides, i):
-                continue
-            self._script_wall_fired.add(i)
             try:
                 if action == SCRIPT_SPAWN_WALL:
-                    sm.spawn_script_wall(sc)
+                    # Same compiled record shape the server passes to
+                    # spawn_script_wall, so origin_script matches too.
+                    sm.spawn_script_wall({
+                        'x': getattr(sc, 'x', 0.0),
+                        'y': getattr(sc, 'y', 0.0),
+                        'x2': getattr(sc, 'x2', 0.0),
+                        'y2': getattr(sc, 'y2', 0.0),
+                        'script_index': i,
+                    })
                 else:
                     sm.delete_script_line(int(getattr(sc, "thing", -1)))
             except Exception:
                 # Prediction must never take the client down; the server's
                 # copy is the authoritative one.
                 continue
-            bridge = getattr(self, "bridge", None)
-            if bridge is not None and hasattr(bridge, "sector_scene"):
+            changed = True
+        if changed:
+            # RenderBridge publishes the scene in engine.game_state.sec_scene,
+            # not as bridge.sector_scene.  Rebuilding THAT scene is what makes
+            # a spawned wall appear and a deleted line disappear in the next
+            # frame (and on the minimap) instead of only in the map model.
+            from engine import game_state as gs
+            scene = getattr(gs, 'sec_scene', None)
+            if scene is not None and getattr(scene, 'sm', None) is sm:
                 try:
-                    bridge.sector_scene.rebuild_from_map()
+                    scene.rebuild_from_map()
                 except Exception:
-                    continue
-            return
+                    pass
 
     def _update_local_state(self) -> None:
         now = time.monotonic()

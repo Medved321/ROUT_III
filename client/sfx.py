@@ -36,8 +36,8 @@ CHANNELS = 24
 # noise, and the envelope is linear attack/release over the duration.
 SOUNDS: dict[str, dict] = {
     # weapons (one timbre per WPN 'snd')
-    "shoot_chainsaw": {"dur": 0.16, "f0": 90, "f1": 70, "shape": "saw",
-                       "noise": 0.35, "amp": 0.35, "release": 0.06, "seed": 11},
+    "shoot_chainsaw": {"dur": 0.18, "f0": 260, "f1": 55, "shape": "square",
+                       "noise": 0.60, "amp": 0.50, "release": 0.05, "seed": 11},
     "shoot_pistol": {"dur": 0.11, "f0": 360, "f1": 150, "shape": "square",
                      "noise": 0.25, "amp": 0.30, "release": 0.05, "seed": 12},
     "shoot_shotgun": {"dur": 0.30, "f0": 200, "f1": 55, "shape": "square",

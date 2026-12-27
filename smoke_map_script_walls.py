@@ -306,15 +306,108 @@ def main() -> int:
             network=SimpleNamespace(latest_state=(
                 1, [{'id': 1, 'x': 800.0, 'y': -20.0}], [], [], [], 0, [], [])),
             _script_wall_prev=(800.0, 20.0),
-            _script_wall_sides={}, _script_wall_fired=set(), bridge=None)
+            _script_wall_sides={}, _script_wall_inside={}, bridge=None)
         GameClient._script_wall_tick(fake)
         if len(sm15.linedefs) != expect_lines:
             fails.append(f"15 {action}: client prediction did not run "
                          f"({len(sm15.linedefs)} lines)")
         if sm15.linedefs[0].front != expect_front:
             fails.append(f"15 {action}: authored line untouched by prediction")
-        if fake._script_wall_fired != {0}:
-            fails.append(f"15 {action}: prediction fired-set {fake._script_wall_fired}")
+
+    # 16. client prediction must refresh the ACTUAL renderer scene
+    #     (engine.game_state.sec_scene, which RenderBridge publishes -- there is
+    #     no bridge.sector_scene).  Without this, a spawned wall blocks but is
+    #     invisible and a deleted line stays drawn as a phantom.
+    from types import SimpleNamespace
+    os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
+    import pygame
+    from engine import game_state as gs
+    from engine.sector_render import SectorScene
+    pygame.init()
+    pygame.display.set_mode((1, 1))
+    from engine import sector_minimap
+    for kind, target_kw, action, payload, expect_lines, expect_front in (
+            ('line', {'target': 0}, SCRIPT_SPAWN_WALL,
+             {'x': 1200.0, 'y': 600.0, 'x2': 1200.0, 'y2': 1000.0}, 5, 0),
+            ('line', {'target': 0}, SCRIPT_DELETE_LINE,
+             {'thing': 1}, 4, -1),
+            ('sector', {'target': 0}, SCRIPT_SPAWN_WALL,
+             {'x': 1200.0, 'y': 600.0, 'x2': 1200.0, 'y2': 1000.0}, 5, 0),
+            ('sector', {'target': 0}, SCRIPT_DELETE_LINE,
+             {'thing': 1}, 4, -1)):
+        sm16 = _room()
+        sm16.scripts.append(MapScript(cond='cross', target_kind=kind,
+                                      action=action, **target_kw, **payload))
+        scene16 = SectorScene(sm16)
+        scene16.door_progress[0] = 0.75
+        sector_minimap.draw(pygame.Surface((20, 20)), scene16, 0, 0, 20)
+        prev_scene = gs.sec_scene
+        gs.sec_scene = scene16
+        try:
+            def _fake16(prev, x, y):
+                return SimpleNamespace(
+                    sector_map=sm16, player_id=1,
+                    network=SimpleNamespace(latest_state=(
+                        1, [{'id': 1, 'x': x, 'y': y}], [], [], [], 0, [], [])),
+                    _script_wall_prev=prev, _script_wall_sides={},
+                    _script_wall_inside={}, bridge=SimpleNamespace())
+            seed = _fake16(None, 800.0, 20.0)
+            GameClient._script_wall_tick(seed)
+            if (seed._script_wall_sides.get(0) != 1 if kind == 'line'
+                    else seed._script_wall_inside.get(0) != 1):
+                fails.append(f"16 {kind}/{action}: landing state was not seeded")
+            seed._script_wall_prev = (800.0, 20.0)
+            # For a sector target, seed outside then step inside; for a line
+            # target, step across the line.
+            seed.network.latest_state = (
+                2, [{'id': 1, 'x': 800.0,
+                     'y': 1800.0 if kind == 'sector' else -20.0}],
+                [], [], [], 0, [], [])
+            GameClient._script_wall_tick(seed)
+            seed.network.latest_state = (
+                3, [{'id': 1, 'x': 800.0,
+                     'y': 800.0 if kind == 'sector' else -20.0}],
+                [], [], [], 0, [], [])
+            GameClient._script_wall_tick(seed)
+            if scene16.n_lines != expect_lines:
+                fails.append(f"16 {kind}/{action}: scene kept {scene16.n_lines} "
+                             f"lines, wanted {expect_lines}")
+            target16 = 4 if action == SCRIPT_SPAWN_WALL else 1
+            if scene16.front_sec[target16] != expect_front:
+                fails.append(f"16 {kind}/{action}: scene front_sec[{target16}] = "
+                             f"{scene16.front_sec[target16]}, wanted {expect_front}")
+            if scene16.bsp is not None:
+                fails.append(f"16 {kind}/{action}: stale BSP was not dropped")
+            if scene16.door_progress.get(0) != 0.75:
+                fails.append(f"16 {kind}/{action}: live door progress was lost")
+            if (id(scene16), 20) in sector_minimap._CACHE:
+                fails.append(f"16 {kind}/{action}: stale minimap cache kept")
+        finally:
+            gs.sec_scene = prev_scene
+
+    # 17. A crossing fires on EVERY pass, not once per party: a once-per-party
+    #     cap in client prediction left the client map behind the server's after
+    #     a return trip (phantom / invisible walls and items behind them).
+    sm17 = _room()
+    sm17.scripts.append(MapScript(
+        cond='cross', target_kind='line', target=0,
+        action=SCRIPT_SPAWN_WALL, x=1200.0, y=600.0, x2=1200.0, y2=1000.0))
+    fake17 = SimpleNamespace(
+        sector_map=sm17, player_id=1,
+        network=SimpleNamespace(latest_state=(
+            1, [{'id': 1, 'x': 800.0, 'y': 20.0}], [], [], [], 0, [], [])),
+        _script_wall_prev=None, _script_wall_sides={},
+        _script_wall_inside={}, bridge=None)
+    GameClient._script_wall_tick(fake17)  # seed
+    for tick, y in enumerate((-20.0, 20.0), 2):
+        fake17.network.latest_state = (
+            tick, [{'id': 1, 'x': 800.0, 'y': y}], [], [], [], 0, [], [])
+        GameClient._script_wall_tick(fake17)
+    if len(sm17.linedefs) != 6:
+        fails.append(f"17 return crossing did not re-fire "
+                     f"({len(sm17.linedefs)} lines, wanted 6)")
+    if any(ld.origin_script != 0 for ld in sm17.linedefs[4:]):
+        fails.append("17 spawned walls lost their origin_script index")
 
     if fails:
         print("FAILS:")

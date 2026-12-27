@@ -186,8 +186,13 @@ try:
     # ── 3. weapons: one normalised height, no gun eats the screen ───────────
     for w, h in PRESETS:
         _scene(w, h)
+        # The chainsaw spans the full width and sits on the bottom edge.
+        saw = _drawn_weapon(0)
+        assert saw is not None and saw.get_width() == w and 0 < saw.get_height() <= h, (
+            f"CHAINSAW@{w}x{h}: drawn {saw.get_size() if saw else None}, "
+            f"wanted width {w} and height <= {h}")
         rows = []
-        for idx in (0, 1, 2, 3, 5):
+        for idx in (1, 2, 3, 5):
             wn = WPN[idx]['n']
             surf = _drawn_weapon(idx)
             assert surf is not None, f"{wn}@{w}x{h} drew nothing"

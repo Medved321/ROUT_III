@@ -299,9 +299,84 @@ def _fit_wpn(key, img, target_h):
         _wpn_fitted[ck] = surf
     return surf
 
+
+# Full-width chainsaw keeps its horizontal reach but is squashed vertically so
+# the drawn hands stay a reasonable size in first person.
+CHAINSAW_HEIGHT_SCALE = 0.6
+
+
+def _fit_wpn_width(key, img, w):
+    """`img` scaled to full viewport width, vertically compressed."""
+    ck = ('width', key, w)
+    surf = _wpn_fitted.get(ck)
+    if surf is None:
+        iw, ih = img.get_width(), img.get_height()
+        if iw < 1 or ih < 1 or w < 1:
+            surf = img
+        else:
+            h = max(1, int(ih * w / iw * CHAINSAW_HEIGHT_SCALE))
+            surf = pygame.transform.scale(img, (w, h))
+        if len(_wpn_fitted) >= _WPN_FITTED_MAX:
+            _wpn_fitted.clear()
+        _wpn_fitted[ck] = surf
+    return surf
+
 # Compose a skin path from the base assets dir (not CWD).
 def _skin_path(rel):
     return os.path.join(gs.assets_dir, rel)
+
+
+def _load_alpha_skin(rel):
+    """Load a weapon frame with real per-pixel alpha, including white-backed RGB PNGs.
+
+    ``convert_alpha()`` on an RGB image only adds an opaque alpha channel: a
+    white studio background stays a white box over the world, and when the
+    drawing sits inside a large canvas, normalising that canvas to WPN_TARGET_H
+    shrinks the weapon itself.  For such images, clear the alpha of the single
+    connected near-white background touching the border and crop to the
+    remaining silhouette.  RGBA skins with existing transparency pass straight
+    through.
+    """
+    surf = pygame.image.load(_skin_path(rel)).convert_alpha()
+    if surf.get_bounding_rect() != surf.get_rect():
+        return surf
+    w, h = surf.get_size()
+    white = pygame.mask.from_threshold(surf, (255, 255, 255), (20, 20, 20))
+    comps = white.connected_components()
+    if not comps:
+        return surf
+    bg = max(comps, key=lambda m: m.count())
+    if bg.count() < w * h // 4:
+        return surf
+    # Erase only a background that reaches the image edge; an isolated white
+    # patch inside the drawing is a highlight, not transparency.
+    border = any(bg.get_at(p) for p in (
+        (0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1),
+        (w // 2, 0), (w // 2, h - 1), (0, h // 2), (w - 1, h // 2),
+    ))
+    if not border:
+        return surf
+    erase = bg.to_surface(setcolor=(255, 255, 255, 0),
+                          unsetcolor=(255, 255, 255, 255))
+    surf.blit(erase, (0, 0), special_flags=pygame.BLEND_RGBA_MULT)
+    rect = surf.get_bounding_rect()
+    if rect.width and rect.height and rect != surf.get_rect():
+        surf = surf.subsurface(rect).copy()
+    return surf
+
+
+# Slight programmatic pixelation of the chainsaw frames, applied once at load
+# time: sample every N-th pixel and nearest-scale back to the cropped size.
+CHAINSAW_PIXEL_FACTOR = 5
+
+
+def _pixelate_skin(surf, factor=CHAINSAW_PIXEL_FACTOR):
+    """Downsample + nearest upscale, keeping the frame size and alpha intact."""
+    if factor <= 1:
+        return surf
+    w, h = surf.get_size()
+    small = pygame.transform.scale(surf, (max(1, w // factor), max(1, h // factor)))
+    return pygame.transform.scale(small, (w, h))
 
 
 def _get_ssg(i):
@@ -331,6 +406,17 @@ _SHOTGUN_FIRE = None
 _SHOTGUN_RECOIL = None
 _CHAINSAW_IDLE = None
 _CHAINSAW_FIRE = None
+# The server's chainsaw cooldown is 1-2 ticks (50-100 ms), far shorter than a
+# readable strike animation. Hold the fire sprite for 0.3 s from each new shot
+# (a rising fire flag or a fresh w_tmr), then force 0.1 s of idle before the
+# next strike can start -- regardless of frame rate or how long fire is held.
+CHAINSAW_STRIKE_HOLD = 0.3
+CHAINSAW_IDLE_GAP = 0.1
+_chainsaw_strike_until = 0.0
+_chainsaw_idle_until = 0.0
+_chainsaw_pending = False
+_chainsaw_fire_prev = False
+_chainsaw_tmr_prev = 0
 
 def _load_pistol():
     global _PISTOL_IDLE, _PISTOL_FIRE
@@ -366,8 +452,8 @@ def _load_shotgun():
 def _load_chainsaw():
     global _CHAINSAW_IDLE, _CHAINSAW_FIRE
     try:
-        _CHAINSAW_IDLE = pygame.image.load(_skin_path('skins/chainsaw_1.png')).convert_alpha()
-        _CHAINSAW_FIRE = pygame.image.load(_skin_path('skins/chainsaw_2.png')).convert_alpha()
+        _CHAINSAW_IDLE = _pixelate_skin(_load_alpha_skin('skins/chainsaw_1.png'))
+        _CHAINSAW_FIRE = _pixelate_skin(_load_alpha_skin('skins/chainsaw_2.png'))
     except Exception as exc:
         _log.warning("cannot load chainsaw skins (%s); placeholder frames used", exc)
         _CHAINSAW_IDLE = _CHAINSAW_FIRE = pygame.Surface((1, 1))
@@ -404,13 +490,24 @@ def draw_wpn(idx, tmr, fire, bob):
         gs.screen.blit(surf, (wx - surf.get_width() // 2, _RY + _RH - gap - surf.get_height() + rcl + bob + off))
 
     if wn == 'CHAINSAW':
+        global _chainsaw_strike_until, _chainsaw_idle_until, _chainsaw_pending
+        global _chainsaw_fire_prev, _chainsaw_tmr_prev
         if _CHAINSAW_IDLE is None:
             _load_chainsaw()
-        shake = random.randint(-ui_px(8), ui_px(8)) if fire else 0
-        img = _CHAINSAW_FIRE if fire else _CHAINSAW_IDLE
-        surf = _fit_wpn(('CHAINSAW', fire), img, target_h)
-        gs.screen.blit(surf, (wx - surf.get_width() // 2 + shake,
-                              _RY + _RH - gap - surf.get_height() + rcl + bob))
+        now = time.monotonic()
+        new_shot = (fire and not _chainsaw_fire_prev) or (tmr > 0 and _chainsaw_tmr_prev == 0)
+        if new_shot:
+            _chainsaw_pending = True
+        if _chainsaw_pending and now >= _chainsaw_idle_until:
+            _chainsaw_strike_until = now + CHAINSAW_STRIKE_HOLD
+            _chainsaw_idle_until = _chainsaw_strike_until + CHAINSAW_IDLE_GAP
+            _chainsaw_pending = False
+        _chainsaw_fire_prev = bool(fire)
+        _chainsaw_tmr_prev = tmr
+        strike = now < _chainsaw_strike_until
+        img = _CHAINSAW_FIRE if strike else _CHAINSAW_IDLE
+        surf = _fit_wpn_width(('CHAINSAW', strike), img, const.W)
+        gs.screen.blit(surf, (0, const.H - surf.get_height() + bob))
     elif wn == 'PISTOL':
         if _PISTOL_IDLE is None:
             _load_pistol()

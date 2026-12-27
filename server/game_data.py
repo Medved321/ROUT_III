@@ -228,7 +228,7 @@ def impact_ttl(tick_rate: int = DEFAULT_TICK_RATE) -> int:
 
 # shots: hitscan is resolved instantly server-side; spread supported
 WPN = [
-    {'n': 'CHAINSAW', 'd': 10, 'r': 100,   'f': 4,  'a': None, 'c': (180, 0, 0),  'snd': 'chainsaw', 'melee': True},
+    {'n': 'CHAINSAW', 'd': 70, 'r': 100,   'f': 20,  'a': None, 'c': (180, 0, 0),  'snd': 'chainsaw', 'melee': True},
     {'n': 'PISTOL',   'd': 10,  'r': 900,   'f': 16, 'a': 'pstl', 'c': (50, 50, 55), 'snd': 'pistol'},
     {'n': 'SHOTGUN',  'd': 25, 'r': 720,   'f': 50, 'a': 'shl',  'c': (100, 70, 40), 'snd': 'shotgun', 'pellets': 7, 'cone': 0.15},
     {'n': 'RIFLE',    'd': 4,  'r': 850,   'f': 8,  'a': 'slg',  'c': (100, 0, 0),  'snd': 'rifle', 'proj': True, 'proj_spd': PLAYER_PROJ_SPEED, 'proj_max_dist': PLAYER_PROJ_MAX_DIST},

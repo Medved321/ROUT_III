@@ -292,7 +292,11 @@ try:
     for w, h in ((640, 480), (1000, 700), (1920, 1080), (3840, 2160)):
         _c.W, _c.H = w, h
         shares = {}
-        for idx in (0, 1, 2, 3, 5):
+        saw = pick(0, 0)
+        assert saw is not None and saw.get_width() == w and 0 < saw.get_height() <= h, (
+            f"CHAINSAW@{w}x{h}: drawn {saw.get_size() if saw else None}, "
+            f"wanted width {w} and height <= {h}")
+        for idx in (1, 2, 3, 5):
             wn = WPN[idx]['n']
             surf = pick(idx, 0)
             target = er.ui_px(er.WPN_TARGET_H[wn])
